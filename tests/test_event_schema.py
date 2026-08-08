@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -7,7 +8,7 @@ from gameframework_sdk.validation import validate_event
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def load(name: str) -> dict:
+def load(name: str) -> dict[str, Any]:
     return yaml.safe_load((FIXTURES / name).read_text())
 
 
@@ -161,14 +162,14 @@ WRITABLE_CRON_JOB = {
 class DictResolver:
     """A resolver over an in-memory catalog, ignoring the version range."""
 
-    def __init__(self, *manifests: dict) -> None:
+    def __init__(self, *manifests: dict[str, Any]) -> None:
         self._by_id = {m["id"]: m for m in manifests}
 
-    def resolve(self, minigame_id: str, version_range: str) -> dict | None:
+    def resolve(self, minigame_id: str, version_range: str) -> dict[str, Any] | None:
         return self._by_id.get(minigame_id)
 
 
-def resolver(*manifests: dict) -> DictResolver:
+def resolver(*manifests: dict[str, Any]) -> DictResolver:
     return DictResolver(*(manifests or (SLIDE_PUZZLE, WRITABLE_CRON_JOB)))
 
 
