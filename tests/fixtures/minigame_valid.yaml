@@ -8,7 +8,8 @@ description:
   de: Erweitere deine Rechte über ein beschreibbares Wartungsskript, das von Cron ausgeführt wird.
 image: ghcr.io/grep-the-flag/minigame-writable-cron-job
 http:
-  port: 8000                       # contract endpoints + the flag-submission surface
+  port: 8000                       # the four /internal/ lifecycle endpoints, nothing else
+  player_facing: false             # no player web surface, so no HTTP router is published (§8.2)
 tcp_ports:
   - port: 22                       # sshd, container port
     protocol: tcp
