@@ -327,3 +327,69 @@ def test_contract_range_grammar_is_enforced() -> None:
     for bad in (">=0.1", ">= 0.1,<1.0", "^1.0", ">=0.1.0,<1.0.0", "*"):
         manifest["contract"] = bad
         assert validate_minigame(manifest) != [], bad
+
+
+# --- §2.1 `http.player_facing` ----------------------------------------------
+#
+# Whether the game serves anything to a *player* on `http.port`. Optional,
+# default `true`. `false` means the framework publishes no HTTP router for it
+# at all and gives the instance no HTTP-tier attachment — the normal shape of
+# a `solve_mode: flag` game with a TCP tier, which prints its flag over SSH
+# and owes players no page (§4.1, §5.1, §8.2).
+
+
+def test_player_facing_false_is_accepted() -> None:
+    manifest = load("minigame_valid.yaml")
+    manifest["http"]["player_facing"] = False
+    assert validate_minigame(manifest) == []
+
+
+def test_player_facing_true_is_accepted() -> None:
+    manifest = load("minigame_valid.yaml")
+    manifest["http"]["player_facing"] = True
+    assert validate_minigame(manifest) == []
+
+
+def test_player_facing_must_be_boolean() -> None:
+    manifest = load("minigame_valid.yaml")
+    manifest["http"]["player_facing"] = "false"
+    assert validate_minigame(manifest) != []
+
+
+def test_schema_declares_the_player_facing_default() -> None:
+    # The default is normative in §2.1 and is where a consumer of the SDK
+    # reads it, so the schema states it rather than only implying it.
+    http = _minigame_schema()["properties"]["http"]
+    assert http["properties"]["player_facing"]["default"] is True
+
+
+def test_valid_fixture_declares_player_facing_false() -> None:
+    # §8.2: the real writable-cron-job has no player-facing surface — the four
+    # lifecycle endpoints are the only thing it serves on http.port.
+    assert load("minigame_valid.yaml")["http"]["player_facing"] is False
+
+
+# --- §2.1 `resources.pids` --------------------------------------------------
+#
+# The container-level PID limit (`--pids-limit`), the manifest half of
+# ADR-0009's "CPU, memory and PID limits derived from the manifest". Optional;
+# the framework applies the default when it is omitted, so a manifest can size
+# the limit but never opt out of one.
+
+
+def test_resources_pids_is_accepted() -> None:
+    manifest = load("minigame_valid.yaml")
+    manifest["resources"]["pids"] = 512
+    assert validate_minigame(manifest) == []
+
+
+def test_resources_pids_must_be_a_positive_integer() -> None:
+    manifest = load("minigame_valid.yaml")
+    for bad in ("512", 0, -1, 1.5):
+        manifest["resources"]["pids"] = bad
+        assert validate_minigame(manifest) != [], bad
+
+
+def test_schema_declares_the_pids_default() -> None:
+    resources = _minigame_schema()["properties"]["resources"]
+    assert resources["properties"]["pids"]["default"] == 256

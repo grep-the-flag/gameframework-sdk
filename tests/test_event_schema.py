@@ -376,3 +376,52 @@ def test_callback_game_token_slot_may_stay_unwired() -> None:
     # slide-puzzle is a callback game (§8.1): its token slot exists for other
     # events to use, and leaving it unwired is the fixture's documented state.
     assert validate_event(load("event_valid.yaml"), resolver=resolver()) == []
+
+
+# --- §3.4 check 14, the `player_facing` clause ------------------------------
+#
+# A minigame declaring `http.player_facing: false` publishes no HTTP router
+# (§2.1), so an explicitly authored `host_label` describes a route that will
+# not exist. Import says so, rather than letting a team discover it when the
+# address the story sends them to answers nothing. Only an *explicit* label is
+# refused — the default is applied as always and simply resolves to no
+# hostname, so a game needs no manifest change to be usable. The clause needs
+# the referenced manifest, so it reaches it through the same resolver as
+# check 1.
+
+PLAYER_FACING_GAME = {**SLIDE_PUZZLE, "http": {"port": 8080}}
+HEADLESS_GAME = {**WRITABLE_CRON_JOB, "http": {"port": 8000, "player_facing": False}}
+
+
+def test_explicit_host_label_against_a_headless_minigame_fails() -> None:
+    manifest = load("event_valid.yaml")
+    manifest["challenges"][1]["minigame"]["host_label"] = "ahab"
+    assert validate_event(manifest, resolver=resolver(PLAYER_FACING_GAME, HEADLESS_GAME)) == [
+        "challenges/escalate: minigame 'writable-cron-job' declares "
+        "http.player_facing false and publishes no HTTP router, so host_label "
+        "'ahab' names no route"
+    ]
+
+
+def test_defaulted_host_label_against_a_headless_minigame_passes() -> None:
+    # The default still applies silently and resolves to no hostname.
+    assert (
+        validate_event(
+            load("event_valid.yaml"), resolver=resolver(PLAYER_FACING_GAME, HEADLESS_GAME)
+        )
+        == []
+    )
+
+
+def test_explicit_host_label_against_a_player_facing_minigame_passes() -> None:
+    manifest = load("event_valid.yaml")
+    manifest["challenges"][0]["minigame"]["host_label"] = "ahab"
+    assert validate_event(manifest, resolver=resolver(PLAYER_FACING_GAME, HEADLESS_GAME)) == []
+
+
+def test_player_facing_clause_is_skipped_without_a_resolver() -> None:
+    # Like checks 1-4: an author editing an event.yaml with no catalog at hand
+    # still gets the uniqueness and reserved-label halves of check 14.
+    manifest = load("event_valid.yaml")
+    manifest["challenges"][1]["minigame"]["host_label"] = "ahab"
+    assert validate_event(manifest) == []
