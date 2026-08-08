@@ -1,7 +1,7 @@
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from importlib.resources import files
-from typing import Protocol
+from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator
 
@@ -26,7 +26,7 @@ class MinigameResolver(Protocol):
     algorithm above it is the same one everywhere.
     """
 
-    def resolve(self, minigame_id: str, version_range: str) -> dict | None:
+    def resolve(self, minigame_id: str, version_range: str) -> dict[str, Any] | None:
         """Return the manifest for `minigame_id` satisfying `version_range`.
 
         Returns `None` when the source holds no such manifest — either the
@@ -38,27 +38,32 @@ class MinigameResolver(Protocol):
         """
 
 
-def _schema(name: str) -> dict:
+def _schema(name: str) -> dict[str, Any]:
     return json.loads((files("gameframework_sdk") / "schemas" / name).read_text())
 
 
-def _schema_errors(schema_file: str, manifest: dict) -> list[str]:
+def _schema_errors(schema_file: str, manifest: dict[str, Any]) -> list[str]:
     validator = Draft202012Validator(_schema(schema_file))
+    # jsonschema ships no type information for `iter_errors`: its overloads
+    # resolve to Unknown under strict, which says something about that package
+    # and nothing about this code. Suppressed at the one call site rather than
+    # by relaxing the rule for `src`.
+    raw = validator.iter_errors(manifest)  # pyright: ignore[reportUnknownMemberType]
     return [
         f"{'/'.join(str(p) for p in error.absolute_path) or '<root>'}: {error.message}"
-        for error in sorted(validator.iter_errors(manifest), key=lambda e: list(e.absolute_path))
+        for error in sorted(raw, key=lambda e: list(e.absolute_path))
     ]
 
 
-def _duplicates(items) -> list:
-    seen: set = set()
-    dupes: set = set()
+def _duplicates(items: Iterable[Any]) -> list[Any]:
+    seen: set[Any] = set()
+    dupes: set[Any] = set()
     for item in items:
         (dupes if item in seen else seen).add(item)
     return sorted(dupes, key=str)
 
 
-def _slot_errors(challenge: dict, minigame: dict) -> list[str]:
+def _slot_errors(challenge: dict[str, Any], minigame: dict[str, Any]) -> list[str]:
     """§3.4 checks 2-4, plus the event half of check 12.
 
     The manifest owns the reward names in both directions (§2.1), so this
@@ -74,9 +79,9 @@ def _slot_errors(challenge: dict, minigame: dict) -> list[str]:
     nobody can submit.
     """
     cid, mid = challenge["id"], minigame["id"]
-    wiring = challenge.get("rewards", {})
-    slots = minigame.get("rewards", {})
-    errors = []
+    wiring: dict[str, Any] = challenge.get("rewards", {})
+    slots: dict[str, Any] = minigame.get("rewards", {})
+    errors: list[str] = []
 
     declared = {r["name"] for r in slots.get("consumes", [])}
     wired = {r["name"] for r in wiring.get("consumes", [])}
@@ -113,7 +118,7 @@ def _slot_errors(challenge: dict, minigame: dict) -> list[str]:
     return errors
 
 
-def _player_facing_label_errors(challenge: dict, minigame: dict) -> list[str]:
+def _player_facing_label_errors(challenge: dict[str, Any], minigame: dict[str, Any]) -> list[str]:
     """§3.4 check 14, the `player_facing` clause.
 
     A minigame declaring `http.player_facing: false` publishes no HTTP router
@@ -136,7 +141,7 @@ def _player_facing_label_errors(challenge: dict, minigame: dict) -> list[str]:
     ]
 
 
-def _dependency_cycle(challenges: list[dict], produced: dict[str, str]) -> str | None:
+def _dependency_cycle(challenges: list[dict[str, Any]], produced: dict[str, str]) -> str | None:
     """§3.4 check 10: the first cycle in the combined dependency graph.
 
     Edges point predecessor → dependent, from both sources: an explicit
@@ -185,7 +190,7 @@ def _dependency_cycle(challenges: list[dict], produced: dict[str, str]) -> str |
     return None
 
 
-def validate_minigame(manifest: dict) -> list[str]:
+def validate_minigame(manifest: dict[str, Any]) -> list[str]:
     """Validate a parsed minigame.yaml: JSON Schema + intra-document checks.
 
     The §2.1 rules layered on top of the schema pass are the ones JSON
@@ -238,7 +243,7 @@ def validate_minigame(manifest: dict) -> list[str]:
 
 
 def validate_event(
-    manifest: dict,
+    manifest: dict[str, Any],
     resolver: MinigameResolver | None = None,
     reserved_host_labels: Collection[str] = (),
 ) -> list[str]:

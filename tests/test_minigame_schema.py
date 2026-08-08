@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -10,11 +11,11 @@ from gameframework_sdk.validation import validate_minigame
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def load(name: str) -> dict:
+def load(name: str) -> dict[str, Any]:
     return yaml.safe_load((FIXTURES / name).read_text())
 
 
-def _minigame_schema() -> dict:
+def _minigame_schema() -> dict[str, Any]:
     schemas = Path(validation.__file__).parent / "schemas"
     return json.loads((schemas / "minigame.schema.json").read_text())
 
