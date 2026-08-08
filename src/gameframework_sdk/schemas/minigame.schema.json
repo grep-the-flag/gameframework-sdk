@@ -32,7 +32,14 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["port"],
-      "properties": {"port": {"$ref": "#/$defs/port"}}
+      "properties": {
+        "port": {"$ref": "#/$defs/port"},
+        "player_facing": {
+          "description": "§2.1: whether this game serves anything to a *player* on http.port. `true` (the default) = it has a web surface, the framework publishes an HTTP router for it at <host_label>.<event_domain>, and the four /internal/ paths are kept off that route by the proxy's prefix refusal (§4.1, ADR-0008 rule 6). `false` = no HTTP router is published at all and the instance gets no HTTP-tier attachment, so the boundary is structural instead of path-based; this is the normal shape of a solve_mode `flag` game with a TCP tier. The http block stays required either way - the framework still calls the lifecycle endpoints over the management network. A challenge using such a minigame may not set challenges[].minigame.host_label (§3.4 check 14).",
+          "type": "boolean",
+          "default": true
+        }
+      }
     },
     "tcp_ports": {
       "type": "array",
@@ -68,7 +75,13 @@
       "required": ["cpu", "memory"],
       "properties": {
         "cpu": {"type": "string", "pattern": "^\\d+(\\.\\d+)?$"},
-        "memory": {"type": "string", "pattern": "^\\d+[KMG]?$"}
+        "memory": {"type": "string", "pattern": "^\\d+[KMG]?$"},
+        "pids": {
+          "description": "§2.1: container-level PID limit (`--pids-limit`), the manifest half of ADR-0009's \"CPU, memory and PID limits derived from the manifest\". The framework applies the default when the field is omitted - the runtime profile always sets some limit, so a manifest can size it but never opt out. Distinct from the per-user process limits inside a shared instance, which are the author's hardening obligation (§4.1, ADR-0018).",
+          "type": "integer",
+          "minimum": 1,
+          "default": 256
+        }
       }
     }
   },

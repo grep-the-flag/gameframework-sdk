@@ -113,6 +113,29 @@ def _slot_errors(challenge: dict, minigame: dict) -> list[str]:
     return errors
 
 
+def _player_facing_label_errors(challenge: dict, minigame: dict) -> list[str]:
+    """§3.4 check 14, the `player_facing` clause.
+
+    A minigame declaring `http.player_facing: false` publishes no HTTP router
+    (§2.1), so an authored `host_label` describes a route that will not exist.
+    The author is told at import rather than discovering it when a team cannot
+    reach the address the story sends them to.
+
+    Only an **explicit** label is refused. The default — the minigame id — is
+    applied as always and simply resolves to no hostname, so a headless game
+    needs no manifest change to be usable in an event.
+    """
+    if "host_label" not in challenge["minigame"]:
+        return []
+    if minigame.get("http", {}).get("player_facing", True):
+        return []
+    return [
+        f"challenges/{challenge['id']}: minigame '{minigame['id']}' declares "
+        f"http.player_facing false and publishes no HTTP router, so host_label "
+        f"'{challenge['minigame']['host_label']}' names no route"
+    ]
+
+
 def _dependency_cycle(challenges: list[dict], produced: dict[str, str]) -> str | None:
     """§3.4 check 10: the first cycle in the combined dependency graph.
 
@@ -243,7 +266,11 @@ def validate_event(
     resolver is; `RESERVED_HOST_LABELS` is the contract's floor and is
     refused with or without a caller-supplied list. Two challenges sharing
     a minigame id share its defaulted label too — check 9 already names
-    that mistake, so it is not reported again as a duplicate label.
+    that mistake, so it is not reported again as a duplicate label. Its
+    third clause — an **explicit** label against a minigame declaring
+    `http.player_facing: false`, which publishes no HTTP router for the
+    label to name — does need the referenced manifest, so it travels
+    through `resolver` with checks 1-4 and is skipped without one.
     """
     errors = _schema_errors("event.schema.json", manifest)
     if errors:
@@ -304,6 +331,7 @@ def validate_event(
                 )
             else:
                 errors += _slot_errors(c, referenced)
+                errors += _player_facing_label_errors(c, referenced)
 
     cycle = _dependency_cycle(challenges, produced)
     if cycle:
