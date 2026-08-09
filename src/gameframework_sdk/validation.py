@@ -333,6 +333,74 @@ def _placeholder_errors(
     return errors
 
 
+def _addresses_port(text: str, minigame_id: str, scope: str | None) -> bool:
+    """Whether `text` carries a `port` placeholder resolving to `minigame_id`.
+
+    `scope` is the minigame a bare `{{minigame.port}}` resolves against: the
+    challenge's own game inside a challenge text, and `None` in the story,
+    which belongs to no challenge and has to name its minigame (§3.2). A
+    malformed or unknown placeholder addresses nothing and is reported by
+    check 13 rather than here.
+    """
+    for _, body in _placeholders(text):
+        reference = _parse_reference(body) if body is not None else None
+        if reference is None:
+            continue
+        named, attribute, _ = reference
+        if attribute == "port" and (named or scope) == minigame_id:
+            return True
+    return False
+
+
+def _tcp_address_errors(
+    manifest: dict[str, Any],
+    challenges: list[dict[str, Any]],
+    resolved: dict[str, dict[str, Any]],
+) -> list[str]:
+    """§3.4 check 15: a game with a TCP tier must be addressed by some text.
+
+    Check 13 bounds the placeholders an author *wrote*; this one requires
+    that one exists. A minigame's published port is allocated at the run
+    preflight and reaches the player through the authored text and nothing
+    else — the UI shows no link, no button and no connection panel
+    (Concept §1) — so a challenge that never names it leaves the team with no
+    way to reach the game at all.
+
+    That is a different failure from a hidden HTTP host label, which the
+    story is *meant* to give away as part of the puzzle: a label can be
+    reasoned out of the narrative, a port allocated per run cannot be
+    reasoned out of anything.
+
+    Checked **per language of the challenge text**, against that text and the
+    story's entry for the same language: a connection line present in `en` and
+    forgotten in `de` strands German-speaking teams exactly as a misspelled
+    placeholder does. `{{minigame.host}}` does not satisfy it — one
+    player-facing TCP host serves the whole installation and an organizer can
+    give it out once, whereas the port cannot be known before the run exists.
+
+    Needs the referenced manifest, so it is skipped with checks 1-4 when no
+    resolver was supplied.
+    """
+    story: dict[str, str] = manifest["story"]
+    errors: list[str] = []
+    for challenge in challenges:
+        minigame_id = challenge["minigame"]["id"]
+        referenced = resolved.get(minigame_id)
+        if referenced is None or not referenced.get("tcp_ports"):
+            continue
+        for language, text in challenge["text"].items():
+            if _addresses_port(text, minigame_id, minigame_id):
+                continue
+            if _addresses_port(story.get(language, ""), minigame_id, None):
+                continue
+            errors.append(
+                f"challenges/{challenge['id']}/text/{language}: minigame "
+                f"'{minigame_id}' declares tcp_ports, but neither this text nor "
+                f"the story carries a port placeholder for it"
+            )
+    return errors
+
+
 def validate_minigame(manifest: dict[str, Any]) -> list[str]:
     """Validate a parsed minigame.yaml: JSON Schema + intra-document checks.
 
@@ -424,6 +492,11 @@ def validate_event(
     its grammar and event-scope half needs only this document, while the
     part reading a referenced manifest's `tcp_ports` is skipped along with
     checks 1-4 when no resolver is given.
+
+    Check 15 (`_tcp_address_errors`) is the mirror of that: where check 13
+    asks whether the placeholders present are correct, it asks whether a
+    challenge running a `tcp_ports` game carries one at all. It reads the
+    referenced manifest and therefore travels with checks 1-4 as well.
     """
     errors = _schema_errors("event.schema.json", manifest)
     if errors:
@@ -489,6 +562,7 @@ def validate_event(
                 errors += _player_facing_label_errors(c, referenced)
 
     errors += _placeholder_errors(manifest, challenges, resolved)
+    errors += _tcp_address_errors(manifest, challenges, resolved)
 
     cycle = _dependency_cycle(challenges, produced)
     if cycle:

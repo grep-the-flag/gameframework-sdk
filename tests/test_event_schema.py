@@ -152,11 +152,19 @@ SLIDE_PUZZLE = {
 WRITABLE_CRON_JOB = {
     "id": "writable-cron-job",
     "version": "1.0.0",
+    # §8.2: reached over SSH and nowhere else. The tcp_ports declaration is
+    # not decoration — it is what makes the default resolver exercise the TCP
+    # tier, check 15 included, instead of a shape no real game has.
+    "tcp_ports": [{"port": 22, "protocol": "tcp"}],
     "rewards": {
         "consumes": [{"name": "player_ssh_keypair", "type": "ssh_keypair"}],
         "produces": [{"name": "cron_flag_token", "type": "token"}],
     },
 }
+
+# The same game without its TCP tier, for the checks that need a manifest
+# declaring no `tcp_ports` at all.
+HTTP_ONLY_GAME = {**WRITABLE_CRON_JOB, "tcp_ports": []}
 
 
 class DictResolver:
@@ -432,8 +440,6 @@ def test_player_facing_clause_is_skipped_without_a_resolver() -> None:
 # The grammar and event-scope half runs on this document alone; the half that
 # reads the referenced manifest's `tcp_ports` is skipped with checks 1-4.
 
-SSH_GAME = {**WRITABLE_CRON_JOB, "tcp_ports": [{"port": 22, "protocol": "tcp"}]}
-
 TWO_PORT_GAME = {
     **WRITABLE_CRON_JOB,
     "tcp_ports": [{"port": 22, "protocol": "tcp"}, {"port": 8022, "protocol": "tcp"}],
@@ -452,17 +458,19 @@ def with_text(challenge_text: str | None = None, story: str | None = None) -> di
 
 def test_short_placeholder_in_challenge_text_passes() -> None:
     manifest = with_text("ssh {{player.handle}}@{{minigame.host}} -p {{minigame.port}}")
-    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, SSH_GAME)) == []
+    assert validate_event(manifest, resolver=resolver()) == []
 
 
 def test_qualified_placeholder_in_story_passes() -> None:
     manifest = with_text(story="The box waits at {{minigame.writable-cron-job.port}}.")
-    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, SSH_GAME)) == []
+    assert validate_event(manifest, resolver=resolver()) == []
 
 
 def test_team_handle_placeholder_passes() -> None:
-    manifest = with_text("Your team is {{team.handle}}.")
-    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, SSH_GAME)) == []
+    # The port placeholder rides along because the referenced game declares
+    # tcp_ports and check 15 requires the text to address it.
+    manifest = with_text("Your team is {{team.handle}}, port {{minigame.port}}.")
+    assert validate_event(manifest, resolver=resolver()) == []
 
 
 def test_unknown_variable_name_fails() -> None:
@@ -518,7 +526,7 @@ def test_every_language_of_a_map_is_checked() -> None:
 
 def test_port_placeholder_against_a_game_without_tcp_ports_fails() -> None:
     manifest = with_text("Port {{minigame.port}}.")
-    assert validate_event(manifest, resolver=resolver()) == [
+    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, HTTP_ONLY_GAME)) == [
         "challenges/escalate/text/en: placeholder '{{minigame.port}}' reads the TCP tier, but "
         "minigame 'writable-cron-job' declares no tcp_ports"
     ]
@@ -529,7 +537,7 @@ def test_host_placeholder_against_a_game_without_tcp_ports_fails() -> None:
     # render the installation's player-facing TCP host — a plausible-looking
     # address that leads nowhere.
     manifest = with_text("The box is at {{minigame.host}}.")
-    assert validate_event(manifest, resolver=resolver()) == [
+    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, HTTP_ONLY_GAME)) == [
         "challenges/escalate/text/en: placeholder '{{minigame.host}}' reads the TCP tier, but "
         "minigame 'writable-cron-job' declares no tcp_ports"
     ]
@@ -550,15 +558,15 @@ def test_indexed_port_form_against_a_multi_port_game_passes() -> None:
 
 def test_undeclared_container_port_fails() -> None:
     manifest = with_text("Port {{minigame.port.2222}}.")
-    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, SSH_GAME)) == [
+    assert validate_event(manifest, resolver=resolver()) == [
         "challenges/escalate/text/en: placeholder '{{minigame.port.2222}}' names container "
         "port 2222, which minigame 'writable-cron-job' does not declare"
     ]
 
 
 def test_host_placeholder_against_a_tcp_game_passes() -> None:
-    manifest = with_text("The box is at {{minigame.host}}.")
-    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, SSH_GAME)) == []
+    manifest = with_text("The box is at {{minigame.host}}, port {{minigame.port}}.")
+    assert validate_event(manifest, resolver=resolver()) == []
 
 
 def test_minigame_named_port_cannot_be_addressed_in_the_qualified_form() -> None:
@@ -574,4 +582,93 @@ def test_minigame_named_port_cannot_be_addressed_in_the_qualified_form() -> None
 def test_tcp_tier_checks_are_skipped_without_a_resolver() -> None:
     # Same rule as checks 1-4: no catalog at hand, the rest still runs.
     manifest = with_text("{{minigame.host}} port {{minigame.port.2222}}.")
+    assert validate_event(manifest) == []
+
+
+# --- §3.4 check 15: a game with a TCP tier must be addressed by some text.
+# Check 13 bounds the placeholders an author wrote; this one requires that one
+# exists. The published port is allocated per run and reaches the player
+# through the text and nothing else — no link, no button (Concept §1) — so a
+# challenge that never names it strands the team with no way in. That is the
+# difference from a hidden HTTP host label, which the story is *meant* to give
+# away: a label can be guessed from the narrative, an allocated port cannot.
+
+
+def test_tcp_game_without_a_port_placeholder_fails() -> None:
+    manifest = with_text("Use what you found.")
+    assert validate_event(manifest, resolver=resolver()) == [
+        "challenges/escalate/text/en: minigame 'writable-cron-job' declares tcp_ports, "
+        "but neither this text nor the story carries a port placeholder for it"
+    ]
+
+
+def test_a_port_placeholder_in_the_story_satisfies_the_check() -> None:
+    # The story is always fully visible, so an address given there reaches the
+    # player as surely as one in the challenge text.
+    manifest = with_text(
+        "Use what you found.", story="The box answers on {{minigame.writable-cron-job.port}}."
+    )
+    assert validate_event(manifest, resolver=resolver()) == []
+
+
+def test_an_indexed_port_placeholder_satisfies_the_check() -> None:
+    manifest = with_text("Dial {{minigame.port.22}}.")
+    assert validate_event(manifest, resolver=resolver()) == []
+
+
+def test_a_host_placeholder_alone_does_not_satisfy_the_check() -> None:
+    # The host is one configured value an organizer can hand out once; the
+    # port is what no player can know before the run exists.
+    manifest = with_text("The box is at {{minigame.host}}.")
+    assert validate_event(manifest, resolver=resolver()) == [
+        "challenges/escalate/text/en: minigame 'writable-cron-job' declares tcp_ports, "
+        "but neither this text nor the story carries a port placeholder for it"
+    ]
+
+
+def test_check_15_runs_per_language() -> None:
+    # A connection line written in `en` and forgotten in `de` strands
+    # German-speaking teams exactly as a misspelled placeholder does.
+    manifest = load("event_valid.yaml")
+    manifest["challenges"][1]["text"] = {
+        "en": "Port {{minigame.port}}.",
+        "de": "Nutze, was du gefunden hast.",
+    }
+    assert validate_event(manifest, resolver=resolver()) == [
+        "challenges/escalate/text/de: minigame 'writable-cron-job' declares tcp_ports, "
+        "but neither this text nor the story carries a port placeholder for it"
+    ]
+
+
+def test_a_story_placeholder_covers_only_the_languages_it_is_written_in() -> None:
+    manifest = load("event_valid.yaml")
+    manifest["challenges"][1]["text"] = {"en": "Use what you found.", "de": "Nutze es."}
+    manifest["story"] = {"en": "The box answers on {{minigame.writable-cron-job.port}}."}
+    assert validate_event(manifest, resolver=resolver()) == [
+        "challenges/escalate/text/de: minigame 'writable-cron-job' declares tcp_ports, "
+        "but neither this text nor the story carries a port placeholder for it"
+    ]
+
+
+def test_an_http_only_game_needs_no_port_placeholder() -> None:
+    manifest = with_text("Find the door.")
+    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, HTTP_ONLY_GAME)) == []
+
+
+def test_a_misspelled_port_placeholder_fails_both_checks() -> None:
+    # The author who typed `prot` gets told what is wrong with what they
+    # wrote *and* that the challenge still has no address — the second is
+    # the one that would otherwise be discovered by a stuck team.
+    manifest = with_text("Port {{minigame.prot}}.")
+    assert validate_event(manifest, resolver=resolver()) == [
+        "challenges/escalate/text/en: unknown placeholder '{{minigame.prot}}'",
+        "challenges/escalate/text/en: minigame 'writable-cron-job' declares tcp_ports, "
+        "but neither this text nor the story carries a port placeholder for it",
+    ]
+
+
+def test_check_15_is_skipped_without_a_resolver() -> None:
+    # It reads the referenced manifest's tcp_ports, so it travels with
+    # checks 1-4: an author with no catalog at hand still gets the rest.
+    manifest = with_text("Use what you found.")
     assert validate_event(manifest) == []

@@ -26,7 +26,10 @@ challenges:
   - id: escalate
     order: 2
     title: {en: Own the Box}
-    text: {en: Use what you found.}
+    # writable-cron-job declares tcp_ports, so check 15 requires the text to
+    # carry its address: the run allocates that port and nothing else tells
+    # the player what it is
+    text: {en: "Use what you found: ssh {{player.handle}}@{{minigame.host}} -p {{minigame.port}}"}
     minigame: {id: writable-cron-job, version: ">=1.0,<2.0"}
     points: 200
     depends_on: []                 # implicit dep on "entry" via player_ssh_keypair
