@@ -60,10 +60,10 @@
       "properties": {
         "consumes": {"type": "array", "items": {"$ref": "#/$defs/rewardDecl"}},
         "produces": {
-          "description": "at most one slot of type `token` - a minigame has one flag or none (§2.1, the schema half of §3.4 check 12); holds for callback games too",
+          "description": "§2.1, the schema half of §3.4 check 12: exactly one slot of type `token` when `solve_mode` resolves to `flag` (the default) - that is the flag the game shows - and at most one otherwise. Exactly one, not at least one: a minigame has one flag or none, and two would leave POST /challenges/{id}/flag without a defined value to compare against. The cap is here; the floor is the conditional at the root of this schema, because it depends on a sibling field.",
           "type": "array",
           "items": {"$ref": "#/$defs/rewardDecl"},
-          "contains": {"type": "object", "properties": {"type": {"const": "token"}}, "required": ["type"]},
+          "contains": {"$ref": "#/$defs/tokenSlot"},
           "minContains": 0,
           "maxContains": 1
         }
@@ -85,7 +85,35 @@
       }
     }
   },
+  "allOf": [
+    {
+      "$comment": "§3.4 check 12, manifest half - the floor that `rewards.produces.maxContains` caps. A `flag` game shows a flag, so a manifest declaring none can never be used by any event and is refused here, in its own author's CI, rather than at an event author's import. `flag` is the default, so the branch has to fire on a manifest that never mentions `solve_mode` at all - hence the `not: required` arm.",
+      "if": {
+        "anyOf": [
+          {"required": ["solve_mode"], "properties": {"solve_mode": {"const": "flag"}}},
+          {"not": {"required": ["solve_mode"]}}
+        ]
+      },
+      "then": {
+        "required": ["rewards"],
+        "properties": {
+          "rewards": {
+            "required": ["produces"],
+            "properties": {
+              "produces": {"contains": {"$ref": "#/$defs/tokenSlot"}, "minContains": 1}
+            }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
+    "tokenSlot": {
+      "description": "a `rewards.produces[]` entry of type `token` - the flag a `solve_mode: flag` game displays (§5.1).",
+      "type": "object",
+      "required": ["type"],
+      "properties": {"type": {"const": "token"}}
+    },
     "langMap": {
       "type": "object",
       "minProperties": 1,

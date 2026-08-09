@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 import yaml
+from jsonschema import Draft202012Validator
 
 import gameframework_sdk.validation as validation
 from gameframework_sdk.validation import validate_minigame
@@ -262,9 +263,7 @@ def test_flag_solve_mode_without_a_token_produces_slot_fails() -> None:
     manifest = load("minigame_valid.yaml")
     manifest["solve_mode"] = "flag"
     manifest["rewards"]["produces"] = [{"name": "cron_flag_token", "type": "password"}]
-    assert validate_minigame(manifest) == [
-        "rewards/produces: solve_mode 'flag' requires at least one produces slot of type 'token'"
-    ]
+    assert [e for e in validate_minigame(manifest) if e.startswith("rewards/produces:")]
 
 
 def test_default_solve_mode_without_a_token_produces_slot_fails() -> None:
@@ -272,9 +271,48 @@ def test_default_solve_mode_without_a_token_produces_slot_fails() -> None:
     # solve_mode at all.
     manifest = load("minigame_valid.yaml")
     del manifest["rewards"]["produces"]
-    assert validate_minigame(manifest) == [
-        "rewards/produces: solve_mode 'flag' requires at least one produces slot of type 'token'"
-    ]
+    assert [e for e in validate_minigame(manifest) if "produces" in e]
+
+
+def test_flag_solve_mode_without_a_rewards_block_fails() -> None:
+    # `rewards` is optional per §2.1 — but not for a `flag` game, which has to
+    # declare the token slot it shows. Dropping the whole block is the same
+    # mistake as dropping `produces`, and must fail the same way.
+    manifest = load("minigame_valid.yaml")
+    del manifest["rewards"]
+    assert [e for e in validate_minigame(manifest) if "rewards" in e]
+
+
+# The three tests above go through `validate_minigame`. The two below pin the
+# rule to the **schema document itself**, which is what §2.1 and §3.4 check 12
+# require: "the manifest-level half ... is a schema check", so a `flag` game
+# declaring no flag fails in its author's own CI rather than at some event
+# author's import. The schema ships as package data under a public `$id`, so a
+# consumer validating against it directly — an editor, a registry pipeline, an
+# author's pre-commit hook — must get the same answer this library gives.
+
+
+def _schema_errors_only(manifest: dict[str, Any]) -> list[str]:
+    validator = Draft202012Validator(_minigame_schema())
+    raw = validator.iter_errors(manifest)  # pyright: ignore[reportUnknownMemberType]
+    return [error.message for error in raw]
+
+
+def test_schema_alone_rejects_a_flag_manifest_without_a_token_slot() -> None:
+    manifest = load("minigame_valid.yaml")
+    manifest["rewards"]["produces"] = [{"name": "cron_flag_password", "type": "password"}]
+    assert _schema_errors_only(manifest) != []
+
+
+def test_schema_alone_accepts_a_callback_manifest_without_a_token_slot() -> None:
+    # The other half of the rule: at most one token slot, never at least one,
+    # for a game that reports its own win. Without this the conditional would
+    # be a blunt "every manifest needs a token".
+    manifest = load("minigame_valid.yaml")
+    del manifest["tcp_ports"]
+    manifest["solve_mode"] = "callback"
+    manifest["rewards"]["produces"] = [{"name": "cron_flag_password", "type": "password"}]
+    assert _schema_errors_only(manifest) == []
 
 
 def test_callback_solve_mode_needs_no_token_produces_slot() -> None:
