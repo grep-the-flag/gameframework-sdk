@@ -348,16 +348,21 @@ def validate_minigame(manifest: dict[str, Any]) -> list[str]:
       between an event and this manifest, so one name bound to two types
       would make §3.4's reward-type check nondeterministic.
 
-    §3.4's checks 11-12 are here for the same reason — they read two fields
-    of this one document against each other:
+    §3.4's check 11 is here for the same reason — it reads two fields of
+    this one document against each other: `solve_mode: callback` is
+    rejected beside any `tcp_ports`, because a team shares one injected
+    credential by design, so a callback from an SSH box cannot say which
+    person earned it.
 
-    - check 11: `solve_mode: callback` is rejected beside any `tcp_ports`.
-      A team shares one injected credential by design, so a callback from
-      an SSH box cannot say which person earned it.
-    - check 12: `solve_mode: flag` (the default) requires at least one
-      `rewards.produces[]` slot of type `token` — the flag the game shows
-      for the player to submit. Nothing else in the pipeline covers it: the
-      flag is consumed by the *framework*, not by another challenge.
+    §3.4's **check 12 is not here**, deliberately. Its manifest half —
+    exactly one `rewards.produces[]` slot of type `token` when `solve_mode`
+    resolves to `flag` (the default), at most one otherwise — is a *schema*
+    check per §2.1, and the schema expresses it: `maxContains` caps it and a
+    root-level conditional supplies the floor. Stating it a second time here
+    would be unreachable code behind the schema pass above, and a second
+    wording of one rule is the thing that later disagrees with itself. The
+    event half of check 12 — that an event actually wires that slot — lives
+    in `_slot_errors`, because only there is there an event.
     """
     errors = _schema_errors("minigame.schema.json", manifest)
     if errors:
@@ -374,14 +379,8 @@ def validate_minigame(manifest: dict[str, Any]) -> list[str]:
         names = [r["name"] for r in rewards.get(slot, [])]
         errors += [f"rewards/{slot}: duplicate reward name '{n}'" for n in _duplicates(names)]
 
-    solve_mode = manifest.get("solve_mode", "flag")
-    if tcp_ports and solve_mode == "callback":
+    if tcp_ports and manifest.get("solve_mode", "flag") == "callback":
         errors.append("solve_mode: 'callback' is not allowed for a minigame declaring tcp_ports")
-    if solve_mode == "flag" and not any(r["type"] == "token" for r in rewards.get("produces", [])):
-        errors.append(
-            "rewards/produces: solve_mode 'flag' requires at least one "
-            "produces slot of type 'token'"
-        )
     return errors
 
 
