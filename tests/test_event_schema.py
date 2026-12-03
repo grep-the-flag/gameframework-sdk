@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from gameframework_sdk.validation import validate_event
@@ -672,3 +673,81 @@ def test_check_15_is_skipped_without_a_resolver() -> None:
     # checks 1-4: an author with no catalog at hand still gets the rest.
     manifest = with_text("Use what you found.")
     assert validate_event(manifest) == []
+
+
+# --- §3.4 two-container minigames: checks 13, 14 and 15 ----------------------
+#
+# The checks that read `tcp_ports` read the main container's list and the
+# companion's together (ADR-0022).
+
+# SSH sits on the companion: the only TCP port of the minigame is not the main
+# container's.
+COMPANION_TCP_GAME = {
+    **HTTP_ONLY_GAME,
+    "companion": {"tcp_ports": [{"port": 22, "protocol": "tcp"}]},
+}
+# One TCP port on each container: 22 on the main one, 8022 on the companion.
+SPLIT_PORT_GAME = {
+    **WRITABLE_CRON_JOB,
+    "companion": {"tcp_ports": [{"port": 8022, "protocol": "tcp"}]},
+}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ssh {{minigame.host}} -p {{minigame.port}}",
+        "Port {{minigame.writable-cron-job.port.22}}.",
+    ],
+)
+def test_placeholders_read_a_tcp_port_that_only_the_companion_declares(text: str) -> None:
+    manifest = with_text(text)
+    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, COMPANION_TCP_GAME)) == []
+
+
+@pytest.mark.parametrize("port", [22, 8022])
+def test_port_suffix_may_name_a_port_of_either_container(port: int) -> None:
+    manifest = with_text(f"Port {{{{minigame.port.{port}}}}}.")
+    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, SPLIT_PORT_GAME)) == []
+
+
+def test_unsuffixed_port_is_ambiguous_across_both_containers() -> None:
+    manifest = with_text("Port {{minigame.port}}.")
+    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, SPLIT_PORT_GAME)) == [
+        "challenges/escalate/text/en: placeholder '{{minigame.port}}' is ambiguous — "
+        "minigame 'writable-cron-job' declares container ports 22, 8022"
+    ]
+
+
+def test_port_suffix_naming_a_port_of_neither_container_fails() -> None:
+    manifest = with_text("Port {{minigame.port.80}}.")
+    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, SPLIT_PORT_GAME)) == [
+        "challenges/escalate/text/en: placeholder '{{minigame.port.80}}' names container "
+        "port 80, which minigame 'writable-cron-job' does not declare"
+    ]
+
+
+def test_a_game_with_only_a_companion_tcp_port_must_be_addressed() -> None:
+    manifest = with_text("Find a way in.")
+    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, COMPANION_TCP_GAME)) == [
+        "challenges/escalate/text/en: minigame 'writable-cron-job' declares tcp_ports, "
+        "but neither this text nor the story carries a port placeholder for it"
+    ]
+
+
+def test_explicit_host_label_names_a_web_surface_on_the_companion() -> None:
+    manifest = load("event_valid.yaml")
+    manifest["challenges"][1]["minigame"]["host_label"] = "ahab"
+    game = {**HEADLESS_GAME, "companion": {"http_port": 8080}}
+    assert validate_event(manifest, resolver=resolver(PLAYER_FACING_GAME, game)) == []
+
+
+def test_explicit_host_label_against_two_containers_without_a_web_surface_fails() -> None:
+    manifest = load("event_valid.yaml")
+    manifest["challenges"][1]["minigame"]["host_label"] = "ahab"
+    game: dict[str, Any] = {**HEADLESS_GAME, "companion": {}}
+    assert validate_event(manifest, resolver=resolver(PLAYER_FACING_GAME, game)) == [
+        "challenges/escalate: minigame 'writable-cron-job' declares "
+        "http.player_facing false and publishes no HTTP router, so host_label "
+        "'ahab' names no route"
+    ]
