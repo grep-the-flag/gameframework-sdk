@@ -432,3 +432,280 @@ def test_resources_pids_must_be_a_positive_integer() -> None:
 def test_schema_declares_the_pids_default() -> None:
     resources = _minigame_schema()["properties"]["resources"]
     assert resources["properties"]["pids"]["default"] == 256
+
+
+# --- §2.1 `companion` / `alias` (ADR-0022): two-container minigames ----------
+#
+# A main container and at most one companion. Every refusal below starts from a
+# valid manifest and breaks it in exactly one way, so the asserted error names
+# the rule under test and nothing else.
+
+
+def companion_game() -> dict[str, Any]:
+    return load("minigame_companion_valid.yaml")
+
+
+def _fields_in_error(manifest: dict[str, Any]) -> list[str]:
+    return [error.split(":")[0] for error in validate_minigame(manifest)]
+
+
+def _set_alias(manifest: dict[str, Any], field: str, name: object) -> None:
+    target = manifest if field == "alias" else manifest["companion"]
+    target["alias"] = name
+
+
+def test_valid_companion_manifest_passes() -> None:
+    assert validate_minigame(companion_game()) == []
+
+
+def test_companion_needs_only_image_and_resources() -> None:
+    # Without a `companion.http_port` there is one web surface at most, so the
+    # main container stays player-facing by default.
+    manifest = companion_game()
+    del manifest["alias"]
+    del manifest["http"]["player_facing"]
+    manifest["companion"] = {
+        "image": manifest["companion"]["image"],
+        "resources": manifest["companion"]["resources"],
+    }
+    assert validate_minigame(manifest) == []
+
+
+@pytest.mark.parametrize("field", ["image", "resources"])
+def test_companion_without_a_required_field_fails(field: str) -> None:
+    manifest = companion_game()
+    del manifest["companion"][field]
+    assert validate_minigame(manifest) == [f"companion: '{field}' is a required property"]
+
+
+def test_companion_is_one_object_and_not_a_list() -> None:
+    # `player_facing` is left to its default: a companion that is not an object
+    # is one mistake, and must not also trip the web-surface rule.
+    manifest = companion_game()
+    del manifest["http"]["player_facing"]
+    manifest["companion"] = [manifest["companion"]]
+    errors = validate_minigame(manifest)
+    assert len(errors) == 1
+    assert errors[0].startswith("companion: ")
+    assert errors[0].endswith("is not of type 'object'")
+
+
+def test_unknown_companion_field_fails() -> None:
+    manifest = companion_game()
+    manifest["companion"]["player_facing"] = False
+    assert validate_minigame(manifest) == [
+        "companion: Additional properties are not allowed ('player_facing' was unexpected)"
+    ]
+
+
+@pytest.mark.parametrize("image", REJECTED_IMAGES)
+def test_invalid_companion_image_rejected(image: str) -> None:
+    manifest = companion_game()
+    manifest["companion"]["image"] = image
+    assert _fields_in_error(manifest) == ["companion/image"]
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"), [("cpu", "half"), ("memory", "512MB"), ("pids", 0), ("pids", "512")]
+)
+def test_companion_resources_follow_the_resources_rules(field: str, bad: object) -> None:
+    manifest = companion_game()
+    manifest["companion"]["resources"][field] = bad
+    assert _fields_in_error(manifest) == [f"companion/resources/{field}"]
+
+
+@pytest.mark.parametrize("field", ["cpu", "memory"])
+def test_companion_resources_require_what_resources_requires(field: str) -> None:
+    manifest = companion_game()
+    del manifest["companion"]["resources"][field]
+    assert validate_minigame(manifest) == [f"companion/resources: '{field}' is a required property"]
+
+
+def test_unknown_companion_resources_field_fails() -> None:
+    manifest = companion_game()
+    manifest["companion"]["resources"]["swap"] = "1G"
+    assert validate_minigame(manifest) == [
+        "companion/resources: Additional properties are not allowed ('swap' was unexpected)"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("entry", "where"),
+    [
+        ({"port": 22}, "companion/tcp_ports/0"),
+        ({"port": 22, "protocol": "udp"}, "companion/tcp_ports/0/protocol"),
+        ({"port": 65536, "protocol": "tcp"}, "companion/tcp_ports/0/port"),
+        ({"port": 22, "protocol": "tcp", "host_port": 2222}, "companion/tcp_ports/0"),
+        (
+            {"port": 22, "protocol": "tcp", "description": "SSH"},
+            "companion/tcp_ports/0/description",
+        ),
+    ],
+)
+def test_companion_tcp_port_items_follow_the_tcp_ports_rules(
+    entry: dict[str, Any], where: str
+) -> None:
+    manifest = companion_game()
+    manifest["companion"]["tcp_ports"] = [entry]
+    assert _fields_in_error(manifest) == [where]
+
+
+@pytest.mark.parametrize("port", [0, 65536, "8080"])
+def test_companion_http_port_must_be_a_port(port: object) -> None:
+    manifest = companion_game()
+    manifest["companion"]["http_port"] = port
+    assert _fields_in_error(manifest) == ["companion/http_port"]
+
+
+@pytest.mark.parametrize("field", ["alias", "companion/alias"])
+@pytest.mark.parametrize("name", ["", "Box", "1box", "-box", "box_1", "b" * 64, 5])
+def test_invalid_alias_fails(field: str, name: object) -> None:
+    manifest = companion_game()
+    _set_alias(manifest, field, name)
+    assert _fields_in_error(manifest) == [field]
+
+
+@pytest.mark.parametrize("field", ["alias", "companion/alias"])
+@pytest.mark.parametrize("name", ["b", "web-2", "b" * 63])
+def test_valid_alias_is_accepted(field: str, name: str) -> None:
+    manifest = companion_game()
+    _set_alias(manifest, field, name)
+    assert validate_minigame(manifest) == []
+
+
+def test_schema_declares_the_alias_defaults() -> None:
+    # The two defaults are what the "aliases differ" rule compares when a
+    # manifest states neither or only one of them.
+    properties = _minigame_schema()["properties"]
+    assert properties["alias"]["default"] == "main"
+    assert properties["companion"]["properties"]["alias"]["default"] == "companion"
+
+
+# --- §3.4 two-container manifest rules ---------------------------------------
+
+
+@pytest.mark.parametrize("name", ["victim", "main"])
+def test_alias_without_a_companion_fails(name: str) -> None:
+    # Spelling out the default is refused too: the field itself is what is
+    # allowed only beside a companion.
+    manifest = load("minigame_valid.yaml")
+    manifest["alias"] = name
+    assert validate_minigame(manifest) == ["<root>: 'companion' is a dependency of 'alias'"]
+
+
+def test_second_web_surface_fails() -> None:
+    manifest = companion_game()
+    manifest["http"]["player_facing"] = True
+    assert validate_minigame(manifest) == ["http/player_facing: False was expected"]
+
+
+def test_second_web_surface_by_default_fails() -> None:
+    # `player_facing` defaults to true, so leaving it out declares the same
+    # second surface as writing it.
+    manifest = companion_game()
+    del manifest["http"]["player_facing"]
+    assert validate_minigame(manifest) == ["http: 'player_facing' is a required property"]
+
+
+@pytest.mark.parametrize(
+    ("player_facing", "message"),
+    [(True, "False was expected"), (None, "'player_facing' is a required property")],
+)
+def test_schema_alone_rejects_a_second_web_surface(
+    player_facing: bool | None, message: str
+) -> None:
+    manifest = companion_game()
+    del manifest["http"]["player_facing"]
+    if player_facing is not None:
+        manifest["http"]["player_facing"] = player_facing
+    assert _schema_errors_only(manifest) == [message]
+
+
+def test_schema_alone_rejects_an_alias_without_a_companion() -> None:
+    manifest = load("minigame_valid.yaml")
+    manifest["alias"] = "victim"
+    assert _schema_errors_only(manifest) == ["'companion' is a dependency of 'alias'"]
+
+
+def test_tcp_port_declared_on_both_containers_fails() -> None:
+    manifest = companion_game()
+    manifest["tcp_ports"] = [{"port": 22, "protocol": "tcp"}]
+    assert validate_minigame(manifest) == [
+        "companion/tcp_ports: port 22 is also declared in tcp_ports"
+    ]
+
+
+def test_duplicate_companion_tcp_port_fails() -> None:
+    manifest = companion_game()
+    manifest["companion"]["tcp_ports"] = [
+        {"port": 22, "protocol": "tcp"},
+        {"port": 22, "protocol": "tcp"},
+    ]
+    assert validate_minigame(manifest) == ["companion/tcp_ports: duplicate port 22"]
+
+
+def test_companion_http_port_colliding_with_a_companion_tcp_port_fails() -> None:
+    manifest = companion_game()
+    manifest["companion"]["http_port"] = 22
+    assert validate_minigame(manifest) == [
+        "companion/http_port: port 22 is also declared in companion/tcp_ports"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("alias", "companion_alias", "name"),
+    [
+        ("attacker", "attacker", "attacker"),  # both written
+        (None, "main", "main"),  # `alias` left to its default
+        ("companion", None, "companion"),  # `companion.alias` left to its default
+    ],
+)
+def test_equal_aliases_fail(alias: str | None, companion_alias: str | None, name: str) -> None:
+    manifest = companion_game()
+    del manifest["alias"]
+    del manifest["companion"]["alias"]
+    if alias is not None:
+        manifest["alias"] = alias
+    if companion_alias is not None:
+        manifest["companion"]["alias"] = companion_alias
+    assert validate_minigame(manifest) == [f"companion/alias: '{name}' is also the alias"]
+
+
+# The three below are accepted pairs: the two containers have separate port
+# spaces, and only TCP container ports are unique across them.
+
+
+def test_companion_tcp_port_may_equal_the_main_http_port() -> None:
+    manifest = companion_game()
+    manifest["companion"]["tcp_ports"] = [{"port": manifest["http"]["port"], "protocol": "tcp"}]
+    assert validate_minigame(manifest) == []
+
+
+def test_companion_http_port_may_equal_the_main_http_port() -> None:
+    manifest = companion_game()
+    manifest["companion"]["http_port"] = manifest["http"]["port"]
+    assert validate_minigame(manifest) == []
+
+
+def test_companion_http_port_may_equal_a_main_tcp_port() -> None:
+    manifest = companion_game()
+    manifest["tcp_ports"] = [{"port": manifest["companion"]["http_port"], "protocol": "tcp"}]
+    assert validate_minigame(manifest) == []
+
+
+# --- §3.4 check 11 over both containers --------------------------------------
+
+
+def test_callback_with_a_tcp_port_on_the_companion_only_fails() -> None:
+    manifest = companion_game()
+    manifest["solve_mode"] = "callback"
+    assert validate_minigame(manifest) == [
+        "solve_mode: 'callback' is not allowed for a minigame declaring tcp_ports"
+    ]
+
+
+def test_callback_two_container_game_without_tcp_ports_passes() -> None:
+    manifest = companion_game()
+    del manifest["companion"]["tcp_ports"]
+    manifest["solve_mode"] = "callback"
+    assert validate_minigame(manifest) == []

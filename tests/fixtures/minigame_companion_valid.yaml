@@ -1,0 +1,34 @@
+schema_version: 1
+contract: ">=0.1,<1.0"
+id: two-box-example
+version: 1.0.0
+name: {en: Two Box Example, de: Zwei-Container-Beispiel}
+description:
+  en: A victim service beside an attacker box the team works from.
+  de: Ein verwundbarer Dienst neben einem Angriffsrechner, von dem aus das Team arbeitet.
+image: ghcr.io/grep-the-flag/minigame-two-box-example
+alias: victim                      # the main container's name on the game network (§4.1)
+http:
+  port: 8000                       # the four /internal/ lifecycle endpoints, nothing else
+  player_facing: false             # the web surface is the companion's (§2.1)
+companion:
+  image: ghcr.io/grep-the-flag/minigame-two-box-example-attacker
+  alias: attacker
+  http_port: 8080                  # the minigame's one web surface
+  tcp_ports:
+    - port: 22                     # sshd, container port; the only TCP port of the minigame
+      protocol: tcp
+      description: {en: SSH access for players, de: SSH-Zugang für Spieler}
+  resources:
+    cpu: "0.5"
+    memory: 256M
+rewards:
+  consumes:
+    - name: player_ssh_keypair
+      type: ssh_keypair
+  produces:
+    - name: two_box_flag_token
+      type: token
+resources:
+  cpu: "0.5"
+  memory: 256M

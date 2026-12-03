@@ -63,6 +63,47 @@ def _duplicates(items: Iterable[Any]) -> list[Any]:
     return sorted(dupes, key=str)
 
 
+def _tcp_ports(minigame: dict[str, Any]) -> list[int]:
+    """The TCP container ports of a minigame, main container first.
+
+    §3.4: every check that reads `tcp_ports` — 11, 13 and 15 — reads the main
+    container's list and the companion's together (§2.1, ADR-0022).
+    """
+    companion: dict[str, Any] = minigame.get("companion", {})
+    return [p["port"] for c in (minigame, companion) for p in c.get("tcp_ports", [])]
+
+
+def _companion_errors(manifest: dict[str, Any]) -> list[str]:
+    """§2.1 / §3.4: the two-container rules that compare sibling values.
+
+    The two the schema can express — `alias` only beside a `companion`, and no
+    second web surface — are in the schema. Only TCP container ports are unique
+    across the containers: a companion port may equal the main container's
+    `http.port`, and `companion.http_port` may equal any main-container port,
+    because the two containers have separate port spaces.
+    """
+    companion: dict[str, Any] | None = manifest.get("companion")
+    if companion is None:
+        return []
+
+    main_tcp = {p["port"] for p in manifest.get("tcp_ports", [])}
+    tcp = [p["port"] for p in companion.get("tcp_ports", [])]
+    errors = [f"companion/tcp_ports: duplicate port {p}" for p in _duplicates(tcp)]
+    errors += [
+        f"companion/tcp_ports: port {p} is also declared in tcp_ports"
+        for p in sorted(main_tcp.intersection(tcp))
+    ]
+    if companion.get("http_port") in tcp:
+        errors.append(
+            f"companion/http_port: port {companion['http_port']} "
+            "is also declared in companion/tcp_ports"
+        )
+    alias = companion.get("alias", "companion")
+    if alias == manifest.get("alias", "main"):
+        errors.append(f"companion/alias: '{alias}' is also the alias")
+    return errors
+
+
 def _slot_errors(challenge: dict[str, Any], minigame: dict[str, Any]) -> list[str]:
     """§3.4 checks 2-4, plus the event half of check 12.
 
@@ -121,10 +162,11 @@ def _slot_errors(challenge: dict[str, Any], minigame: dict[str, Any]) -> list[st
 def _player_facing_label_errors(challenge: dict[str, Any], minigame: dict[str, Any]) -> list[str]:
     """§3.4 check 14, the `player_facing` clause.
 
-    A minigame declaring `http.player_facing: false` publishes no HTTP router
-    (§2.1), so an authored `host_label` describes a route that will not exist.
-    The author is told at import rather than discovering it when a team cannot
-    reach the address the story sends them to.
+    A minigame with no web surface at all — `http.player_facing: false` and no
+    `companion.http_port` — publishes no HTTP router (§2.1), so an authored
+    `host_label` describes a route that will not exist. The author is told at
+    import rather than discovering it when a team cannot reach the address the
+    story sends them to.
 
     Only an **explicit** label is refused. The default — the minigame id — is
     applied as always and simply resolves to no hostname, so a headless game
@@ -133,6 +175,8 @@ def _player_facing_label_errors(challenge: dict[str, Any], minigame: dict[str, A
     if "host_label" not in challenge["minigame"]:
         return []
     if minigame.get("http", {}).get("player_facing", True):
+        return []
+    if "http_port" in minigame.get("companion", {}):
         return []
     return [
         f"challenges/{challenge['id']}: minigame '{minigame['id']}' declares "
@@ -311,7 +355,7 @@ def _placeholder_errors(
                 referenced = resolved.get(minigame_id)
                 if referenced is None:
                     continue
-                declared = [p["port"] for p in referenced.get("tcp_ports", [])]
+                declared = _tcp_ports(referenced)
                 if not declared:
                     errors.append(
                         f"{at}: placeholder '{raw}' reads the TCP tier, but minigame "
@@ -386,7 +430,7 @@ def _tcp_address_errors(
     for challenge in challenges:
         minigame_id = challenge["minigame"]["id"]
         referenced = resolved.get(minigame_id)
-        if referenced is None or not referenced.get("tcp_ports"):
+        if referenced is None or not _tcp_ports(referenced):
             continue
         for language, text in challenge["text"].items():
             if _addresses_port(text, minigame_id, minigame_id):
@@ -415,12 +459,14 @@ def validate_minigame(manifest: dict[str, Any]) -> list[str]:
       unique within their own array. §6 makes the reward name the join key
       between an event and this manifest, so one name bound to two types
       would make §3.4's reward-type check nondeterministic.
+    - the two-container rules that compare sibling values
+      (`_companion_errors`).
 
     §3.4's check 11 is here for the same reason — it reads two fields of
     this one document against each other: `solve_mode: callback` is
-    rejected beside any `tcp_ports`, because a team shares one injected
-    credential by design, so a callback from an SSH box cannot say which
-    person earned it.
+    rejected beside a TCP port on either container, because a team shares one
+    injected credential by design, so a callback from an SSH box cannot say
+    which person earned it.
 
     §3.4's **check 12 is not here**, deliberately. Its manifest half —
     exactly one `rewards.produces[]` slot of type `token` when `solve_mode`
@@ -447,7 +493,8 @@ def validate_minigame(manifest: dict[str, Any]) -> list[str]:
         names = [r["name"] for r in rewards.get(slot, [])]
         errors += [f"rewards/{slot}: duplicate reward name '{n}'" for n in _duplicates(names)]
 
-    if tcp_ports and manifest.get("solve_mode", "flag") == "callback":
+    errors += _companion_errors(manifest)
+    if _tcp_ports(manifest) and manifest.get("solve_mode", "flag") == "callback":
         errors.append("solve_mode: 'callback' is not allowed for a minigame declaring tcp_ports")
     return errors
 
@@ -482,10 +529,10 @@ def validate_event(
     refused with or without a caller-supplied list. Two challenges sharing
     a minigame id share its defaulted label too — check 9 already names
     that mistake, so it is not reported again as a duplicate label. Its
-    third clause — an **explicit** label against a minigame declaring
-    `http.player_facing: false`, which publishes no HTTP router for the
-    label to name — does need the referenced manifest, so it travels
-    through `resolver` with checks 1-4 and is skipped without one.
+    third clause — an **explicit** label against a minigame with no web
+    surface at all, which publishes no HTTP router for the label to name —
+    does need the referenced manifest, so it travels through `resolver` with
+    checks 1-4 and is skipped without one.
 
     Check 13 validates the access placeholders in `story` and
     `challenges[].text` (`_placeholder_errors`). It straddles the same line:
