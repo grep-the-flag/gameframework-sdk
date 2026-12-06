@@ -7,9 +7,9 @@
   "required": ["schema_version", "contract", "id", "version", "name", "story", "scoring", "unlock_mode", "challenges"],
   "properties": {
     "schema_version": {"const": 1},
-    "contract": {"type": "string", "pattern": "^>=\\d+\\.\\d+,<\\d+\\.\\d+$", "description": "SDK contract version range, fixed grammar (sdk-contract-v1.md §2.1, decided 2026-08-07): exactly one comparator pair `>=A.B,<C.D`, no whitespace, bounds MAJOR.MINOR."},
-    "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"},
-    "version": {"type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+(-[0-9A-Za-z-.]+)?(\\+[0-9A-Za-z-.]+)?$"},
+    "contract": {"type": "string", "pattern": "^>=[0-9]+\\.[0-9]+,<[0-9]+\\.[0-9]+(?![\\s\\S])", "description": "SDK contract version range, fixed grammar (sdk-contract-v1.md §2.1, decided 2026-08-07): exactly one comparator pair `>=A.B,<C.D`, no whitespace, bounds MAJOR.MINOR."},
+    "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
+    "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-.]+)?(\\+[0-9A-Za-z-.]+)?(?![\\s\\S])"},
     "name": {"$ref": "#/$defs/langMap"},
     "story": {
       "$ref": "#/$defs/langMap",
@@ -27,7 +27,7 @@
         "additionalProperties": false,
         "required": ["id", "order", "title", "text", "minigame", "points"],
         "properties": {
-          "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"},
+          "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
           "order": {"type": "integer", "minimum": 1},
           "title": {"$ref": "#/$defs/langMap"},
           "text": {
@@ -39,9 +39,9 @@
             "additionalProperties": false,
             "required": ["id", "version"],
             "properties": {
-              "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"},
-              "version": {"type": "string", "pattern": "^>=\\d+\\.\\d+,<\\d+\\.\\d+$", "description": "SemVer range over the referenced minigame's own version — same fixed range grammar as `contract` (§3.2), but a different axis."},
-              "host_label": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}$", "description": "§3.2: the DNS label this game's HTTP tier is published under (`<host_label>.<event_domain>`). Optional, defaulting to the minigame id — an event-authoring field, deliberately not a manifest field: the label belongs to the story. Same slug grammar as an id; unique within the event over the *effective* labels (after defaulting) and none of the installation's reserved host labels, `callback` always among them (§3.4 check 14). Never rendered to players."}
+              "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
+              "version": {"type": "string", "pattern": "^>=[0-9]+\\.[0-9]+,<[0-9]+\\.[0-9]+(?![\\s\\S])", "description": "SemVer range over the referenced minigame's own version — same fixed range grammar as `contract` (§3.2), but a different axis."},
+              "host_label": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])", "description": "§3.2: the DNS label this game's HTTP tier is published under (`<host_label>.<event_domain>`). Optional, defaulting to the minigame id — an event-authoring field, deliberately not a manifest field: the label belongs to the story. Same slug grammar as an id; unique within the event over the *effective* labels (after defaulting) and none of the installation's reserved host labels, `callback` always among them (§3.4 check 14). Never rendered to players."}
             }
           },
           "points": {"type": "integer", "minimum": 0},
@@ -64,7 +64,7 @@
     "langMap": {
       "type": "object",
       "minProperties": 1,
-      "propertyNames": {"type": "string", "pattern": "^[a-z]{2}(-[A-Z]{2})?$"},
+      "propertyNames": {"type": "string", "pattern": "^[a-z]{2}(-[A-Z]{2})?(?![\\s\\S])"},
       "additionalProperties": {"type": "string", "minLength": 1}
     },
     "rewardDecl": {
@@ -72,7 +72,7 @@
       "additionalProperties": false,
       "required": ["name", "type"],
       "properties": {
-        "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,62}$"},
+        "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,62}(?![\\s\\S])"},
         "type": {"enum": ["ssh_keypair", "password", "token", "ssl_cert"]}
       }
     },
@@ -81,7 +81,7 @@
       "additionalProperties": false,
       "required": ["name"],
       "properties": {
-        "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,62}$"}
+        "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,62}(?![\\s\\S])"}
       }
     }
   }
