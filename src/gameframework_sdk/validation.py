@@ -42,6 +42,19 @@ def _schema(name: str) -> dict[str, Any]:
     return json.loads((files("gameframework_sdk") / "schemas" / name).read_text())
 
 
+def _path_part_key(part: object) -> tuple[int, int, str]:
+    """Order the parts of an error path: numbers, then other keys, then strings.
+
+    YAML builds mapping keys of any scalar type (`no` is `False`, `1` is an
+    int, `1.5` a float), so one position of two error paths can hold a str and
+    something else, which Python refuses to compare. Numbers keep their
+    numeric order, so list indices still sort as they always did.
+    """
+    if isinstance(part, str):
+        return (1, 0, part)
+    return (0, part if isinstance(part, int) else 0, str(part))
+
+
 def _schema_errors(schema_file: str, manifest: dict[str, Any]) -> list[str]:
     validator = Draft202012Validator(_schema(schema_file))
     # jsonschema ships no type information for `iter_errors`: its overloads
@@ -51,7 +64,7 @@ def _schema_errors(schema_file: str, manifest: dict[str, Any]) -> list[str]:
     raw = validator.iter_errors(manifest)  # pyright: ignore[reportUnknownMemberType]
     return [
         f"{'/'.join(str(p) for p in error.absolute_path) or '<root>'}: {error.message}"
-        for error in sorted(raw, key=lambda e: list(e.absolute_path))
+        for error in sorted(raw, key=lambda e: [_path_part_key(p) for p in e.absolute_path])
     ]
 
 
@@ -286,7 +299,10 @@ def _parse_reference(body: str) -> tuple[str | None, str, int | None] | None:
 
     if not rest:
         return minigame_id, attribute, None
-    if attribute != "port" or len(rest) != 1 or not rest[0].isdigit():
+    # `str.isdigit` also takes superscripts (which `int` refuses) and every
+    # script's digits (which `int` reads as their ASCII value); the grammar
+    # knows only 0-9.
+    if attribute != "port" or len(rest) != 1 or not (rest[0].isascii() and rest[0].isdigit()):
         return None
     return minigame_id, attribute, int(rest[0])
 
@@ -521,6 +537,13 @@ def validate_event(
     still runs, because an author editing an `event.yaml` with no catalog
     at hand should still get the rest of the pipeline.
 
+    Every manifest the resolver returns is itself run through
+    `validate_minigame`, and its errors are reported here as
+    `minigame '<id>': <error>`: a resolver hands over whatever it has stored,
+    and the checks below read fields only a valid manifest is sure to carry.
+    One that fails is treated like one that does not resolve for every check
+    that would read it.
+
     Check 14 (host labels) runs over the *effective* labels — an explicit
     `host_label` or the `minigame.id` default (§3.2): unique within the
     event, and none of the installation's reserved labels. The reserved
@@ -584,6 +607,11 @@ def validate_event(
             produced[r["name"]] = c["id"]
 
     for c in challenges:
+        consumed = [r["name"] for r in c.get("rewards", {}).get("consumes", [])]
+        errors += [
+            f"challenges/{c['id']}: reward '{n}' consumed more than once"
+            for n in _duplicates(consumed)
+        ]
         for r in c.get("rewards", {}).get("consumes", []):
             name = r["name"]
             if name not in produced:
@@ -594,6 +622,7 @@ def validate_event(
                 errors.append(f"challenges/{c['id']}: consumed reward '{name}' produced by itself")
 
     resolved: dict[str, dict[str, Any]] = {}
+    own_errors: dict[str, list[str]] = {}  # per distinct minigame id, validated once
     if resolver is not None:
         for c in challenges:
             ref = c["minigame"]
@@ -604,6 +633,11 @@ def validate_event(
                     "does not resolve to a manifest"
                 )
             else:
+                if ref["id"] not in own_errors:
+                    own_errors[ref["id"]] = validate_minigame(referenced)
+                    errors += [f"minigame '{ref['id']}': {e}" for e in own_errors[ref["id"]]]
+                if own_errors[ref["id"]]:
+                    continue
                 resolved[ref["id"]] = referenced
                 errors += _slot_errors(c, referenced)
                 errors += _player_facing_label_errors(c, referenced)

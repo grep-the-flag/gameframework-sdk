@@ -359,6 +359,33 @@ def test_yaml_norwegian_language_key_is_rejected() -> None:
     assert validate_minigame(manifest) != []
 
 
+@pytest.mark.parametrize(
+    ("key", "refused"), [("no", "name/False"), ("1", "name/1"), ("1.5", "name/1.5")]
+)
+def test_errors_under_keys_of_mixed_types_are_reported_not_a_crash(key: str, refused: str) -> None:
+    # Two errors whose paths differ in type at one position - `en` beside a
+    # bool or int key, both of which YAML produces - used to make the sort
+    # that orders the messages raise TypeError.
+    manifest = yaml.safe_load((FIXTURES / "minigame_valid.yaml").read_text())
+    manifest["name"] = yaml.safe_load(f"name: {{en: '', {key}: ''}}")["name"]
+    errors = validate_minigame(manifest)
+    assert [e.split(":")[0] for e in errors] == ["name", refused, "name/en"]
+
+
+def test_errors_under_list_indices_keep_numeric_order() -> None:
+    # The sort key that orders messages must not turn indices into strings:
+    # as text, 10 would come before 2.
+    manifest = load("minigame_valid.yaml")
+    manifest["tcp_ports"] = [{"port": 22 + i, "protocol": "tcp"} for i in range(11)]
+    manifest["tcp_ports"][2]["port"] = 0
+    manifest["tcp_ports"][10]["port"] = 0
+    errors = validate_minigame(manifest)
+    assert [e.split(":")[0] for e in errors if e.startswith("tcp_ports/")] == [
+        "tcp_ports/2/port",
+        "tcp_ports/10/port",
+    ]
+
+
 def test_contract_range_grammar_is_enforced() -> None:
     # §2.1 fixed grammar (decided 2026-08-07): exactly one comparator pair
     # `>=A.B,<C.D` — no whitespace, no other comparators, bounds MAJOR.MINOR.
