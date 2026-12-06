@@ -1,10 +1,11 @@
+import copy
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
-from gameframework_sdk.validation import validate_event
+from gameframework_sdk.validation import validate_event, validate_minigame
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -134,8 +135,22 @@ def test_self_dependency_is_not_also_reported_as_a_cycle() -> None:
 # skipped — each caller supplies its own source (registry catalog, local
 # artifact store, working directory).
 
+# What `validate_event` runs through `validate_minigame` for every manifest the
+# resolver returns, so a stand-in is a whole manifest: these are the fields
+# no check below is about.
+MINIGAME_BASICS = {
+    "schema_version": 1,
+    "contract": ">=0.1,<1.0",
+    "http": {"port": 8000},
+    "resources": {"cpu": "0.5", "memory": "256M"},
+}
+
 SLIDE_PUZZLE = {
+    **MINIGAME_BASICS,
     "id": "slide-puzzle",
+    "name": {"en": "Slide Puzzle"},
+    "description": {"en": "Slide the tiles into order."},
+    "image": "ghcr.io/grep-the-flag/minigame-slide-puzzle",
     "version": "1.2.0",
     # §8.1: solved by *finishing* it — nothing to paste. Also what makes
     # leaving its token slot unwired legal: the "wire the flag token" half of
@@ -151,7 +166,11 @@ SLIDE_PUZZLE = {
 }
 
 WRITABLE_CRON_JOB = {
+    **MINIGAME_BASICS,
     "id": "writable-cron-job",
+    "name": {"en": "Writable Cron Job"},
+    "description": {"en": "Escalate through a cron job you may write to."},
+    "image": "ghcr.io/grep-the-flag/minigame-writable-cron-job",
     "version": "1.0.0",
     # §8.2: reached over SSH and nowhere else. The tcp_ports declaration is
     # not decoration — it is what makes the default resolver exercise the TCP
@@ -682,14 +701,18 @@ def test_check_15_is_skipped_without_a_resolver() -> None:
 
 # SSH sits on the companion: the only TCP port of the minigame is not the main
 # container's.
+COMPANION = {
+    "image": "ghcr.io/grep-the-flag/minigame-writable-cron-job-companion",
+    "resources": {"cpu": "0.5", "memory": "256M"},
+}
 COMPANION_TCP_GAME = {
     **HTTP_ONLY_GAME,
-    "companion": {"tcp_ports": [{"port": 22, "protocol": "tcp"}]},
+    "companion": {**COMPANION, "tcp_ports": [{"port": 22, "protocol": "tcp"}]},
 }
 # One TCP port on each container: 22 on the main one, 8022 on the companion.
 SPLIT_PORT_GAME = {
     **WRITABLE_CRON_JOB,
-    "companion": {"tcp_ports": [{"port": 8022, "protocol": "tcp"}]},
+    "companion": {**COMPANION, "tcp_ports": [{"port": 8022, "protocol": "tcp"}]},
 }
 
 
@@ -738,16 +761,131 @@ def test_a_game_with_only_a_companion_tcp_port_must_be_addressed() -> None:
 def test_explicit_host_label_names_a_web_surface_on_the_companion() -> None:
     manifest = load("event_valid.yaml")
     manifest["challenges"][1]["minigame"]["host_label"] = "ahab"
-    game = {**HEADLESS_GAME, "companion": {"http_port": 8080}}
+    game = {**HEADLESS_GAME, "companion": {**COMPANION, "http_port": 8080}}
     assert validate_event(manifest, resolver=resolver(PLAYER_FACING_GAME, game)) == []
 
 
 def test_explicit_host_label_against_two_containers_without_a_web_surface_fails() -> None:
     manifest = load("event_valid.yaml")
     manifest["challenges"][1]["minigame"]["host_label"] = "ahab"
-    game: dict[str, Any] = {**HEADLESS_GAME, "companion": {}}
+    game: dict[str, Any] = {**HEADLESS_GAME, "companion": COMPANION}
     assert validate_event(manifest, resolver=resolver(PLAYER_FACING_GAME, game)) == [
         "challenges/escalate: minigame 'writable-cron-job' declares "
         "http.player_facing false and publishes no HTTP router, so host_label "
         "'ahab' names no route"
+    ]
+
+
+# --- Inputs that used to crash validate_event or be read wrongly -------------
+
+
+@pytest.mark.parametrize("digits", ["²", "٢٢"])
+@pytest.mark.parametrize("form", ["minigame.port.{}", "minigame.writable-cron-job.port.{}"])
+def test_placeholder_port_in_non_ascii_digits_is_unknown(form: str, digits: str) -> None:
+    # U+00B2 is a digit to `str.isdigit` that `int` refuses (it raised
+    # ValueError), U+0662 one that `int` reads as 2 (it parsed as port 22).
+    raw = "{{" + form.format(digits) + "}}"
+    assert validate_event(with_text(f"Port {raw}.")) == [
+        f"challenges/escalate/text/en: unknown placeholder '{raw}'"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("key", "refused"), [("no", "name/False"), ("1", "name/1"), ("1.5", "name/1.5")]
+)
+def test_errors_under_keys_of_mixed_types_are_reported_not_a_crash(key: str, refused: str) -> None:
+    # Same sort as in test_minigame_schema.py, reached through the event schema.
+    manifest = load("event_valid.yaml")
+    manifest["name"] = yaml.safe_load(f"name: {{en: '', {key}: ''}}")["name"]
+    errors = validate_event(manifest)
+    assert [e.split(":")[0] for e in errors] == ["name", refused, "name/en"]
+
+
+def test_reward_consumed_twice_in_one_challenge_fails() -> None:
+    # `consumes` is a list, so nothing in the schema stops a repeated name, and
+    # the sets in check 3 collapse it. The core stores one row per consumed
+    # reward and challenge.
+    manifest = load("event_valid.yaml")
+    manifest["challenges"][1]["rewards"]["consumes"] = [{"name": "player_ssh_keypair"}] * 2
+    assert validate_event(manifest) == [
+        "challenges/escalate: reward 'player_ssh_keypair' consumed more than once"
+    ]
+
+
+def test_reward_consumed_once_by_each_of_two_challenges_passes() -> None:
+    manifest = load("event_valid.yaml")
+    third = copy.deepcopy(manifest["challenges"][1])
+    third.update(id="third", order=3, minigame={"id": "third-game", "version": ">=1.0,<2.0"})
+    third["rewards"] = {"consumes": [{"name": "player_ssh_keypair"}]}
+    manifest["challenges"].append(third)
+    assert validate_event(manifest) == []
+
+
+# --- A resolved manifest is validated, not trusted ---------------------------
+#
+# `validate_event` is what the registry's CI calls, and a resolver hands it
+# whatever it has stored. Each manifest it returns goes through
+# `validate_minigame`; its errors come back under the artifact's name, and no
+# check that reads the manifest runs on one that failed.
+
+
+def without(manifest: dict[str, Any], field: str) -> dict[str, Any]:
+    return {k: v for k, v in manifest.items() if k != field}
+
+
+def test_an_invalid_resolved_manifest_is_reported_under_its_name() -> None:
+    broken = without(WRITABLE_CRON_JOB, "http")
+    assert validate_event(load("event_valid.yaml"), resolver=resolver(SLIDE_PUZZLE, broken)) == [
+        "minigame 'writable-cron-job': <root>: 'http' is a required property"
+    ]
+
+
+def test_every_resolved_manifest_is_validated() -> None:
+    first, second = without(SLIDE_PUZZLE, "resources"), without(WRITABLE_CRON_JOB, "http")
+    assert validate_event(load("event_valid.yaml"), resolver=resolver(first, second)) == [
+        "minigame 'slide-puzzle': <root>: 'resources' is a required property",
+        "minigame 'writable-cron-job': <root>: 'http' is a required property",
+    ]
+
+
+def test_a_resolved_manifest_gets_the_checks_the_schema_cannot_express() -> None:
+    # A companion TCP port equal to the main container's: refused by
+    # `validate_minigame`'s code, not by its JSON schema.
+    game = {
+        **WRITABLE_CRON_JOB,
+        "companion": {**COMPANION, "tcp_ports": [{"port": 22, "protocol": "tcp"}]},
+    }
+    own_errors = validate_minigame(game)
+    assert own_errors != []
+    assert validate_event(load("event_valid.yaml"), resolver=resolver(SLIDE_PUZZLE, game)) == [
+        f"minigame 'writable-cron-job': {error}" for error in own_errors
+    ]
+
+
+def test_a_partial_resolved_manifest_is_reported_under_its_name() -> None:
+    partial = {"id": "slide-puzzle", "version": "1.2.0"}
+    errors = validate_event(load("event_valid.yaml"), resolver=resolver(partial, WRITABLE_CRON_JOB))
+    assert errors != []
+    assert all(error.startswith("minigame 'slide-puzzle': ") for error in errors)
+
+
+def test_checks_reading_an_invalid_resolved_manifest_are_skipped() -> None:
+    # Check 15 would also name this text, which carries no address for the
+    # game's tcp_ports; it is not run on a manifest that failed.
+    manifest = with_text("Find a way in.")
+    broken = without(WRITABLE_CRON_JOB, "http")
+    assert validate_event(manifest, resolver=resolver(SLIDE_PUZZLE, broken)) == [
+        "minigame 'writable-cron-job': <root>: 'http' is a required property"
+    ]
+
+
+def test_an_invalid_manifest_referenced_by_two_challenges_is_reported_once() -> None:
+    # Check 9 already names the repeated reference; the manifest's own errors
+    # are not repeated beside it, and no check reads it for either challenge.
+    manifest = load("event_valid.yaml")
+    manifest["challenges"][0]["minigame"]["id"] = "writable-cron-job"
+    broken = without(WRITABLE_CRON_JOB, "http")
+    assert validate_event(manifest, resolver=resolver(broken)) == [
+        "challenges: duplicate minigame id 'writable-cron-job'",
+        "minigame 'writable-cron-job': <root>: 'http' is a required property",
     ]
