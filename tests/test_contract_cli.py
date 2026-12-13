@@ -212,6 +212,36 @@ def test_only_a_plain_http_origin_is_accepted(
     assert "--base-url" in usage_error(arguments(tmp_path, url), capsys)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://ci:SUPERSECRET@game",
+        "http://ci:SUPERSECRET@game:8000",
+        "http://game:SUPERSECRET",
+        "http://game:8000?key=SUPERSECRET",
+        "http://game:8000#SUPERSECRET",
+    ],
+    ids=["https-with-password", "http-with-password", "not-a-port", "query", "fragment"],
+)
+def test_a_rejected_base_url_is_not_repeated(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], url: str
+) -> None:
+    error = usage_error(arguments(tmp_path, url), capsys)
+    assert "plain http://host[:port] origin" in error
+    assert "SUPERSECRET" not in error
+
+
+@pytest.mark.parametrize(
+    "extra", [["--token", "SUPERSECRET"], ["--base-uri=http://ci:SUPERSECRET@game"]]
+)
+def test_an_unrecognized_argument_is_named_without_its_value(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str]
+) -> None:
+    error = usage_error([*arguments(tmp_path, URL), *extra], capsys)
+    assert extra[0].split("=")[0] in error
+    assert "SUPERSECRET" not in error
+
+
 @pytest.mark.parametrize("token", ["", "\n", "two words\n", "bad\tchar", "ümlaut"])
 def test_a_token_that_cannot_go_in_a_header_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], token: str

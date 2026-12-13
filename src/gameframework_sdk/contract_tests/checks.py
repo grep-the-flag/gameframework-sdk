@@ -5,7 +5,8 @@ that a rule a minigame breaks reddens the check that names it; where a check com
 it compares them with each other rather than with what another rule would require. A check that
 cannot be set up or judged is BLOCKED, never PASS. A breach seen outside the calls of the check
 that names it is added to that check at the end of the run: every status answer is judged where it
-arrives, and a refused or vanished team is noticed wherever it happens.
+arrives. What only a lost or a returned team shows is judged when all teams have come and gone,
+and counts only if nothing else failed, so that one fault is not reported twice.
 """
 
 import json
@@ -150,20 +151,34 @@ class Instance:
         self.breaches: dict[str, str] = {}  # check name: what was seen outside its own calls
         self.held: Counter[str] = Counter()  # accepted provision calls of each team not torn down
         self.ready: set[str] = set()  # teams seen ready, whose removal nothing has asked for
+        self.gone: dict[str, str] = {}  # absent team: the check that says status answers 404
+        self.late: dict[str, str] = {}  # check name: what counts if nothing else failed
+
+    def stranger(self) -> str:
+        """The id of a team nobody has provisioned."""
+        team_id = str(uuid.uuid4())
+        self.gone[team_id] = "status.unknown_team"
+        return team_id
 
     def breach(self, check: str, message: str) -> None:
         self.breaches.setdefault(check, message)
 
     def _call(
-        self, method: str, path: str, body: bytes | None, extra: dict[str, str] | None = None
+        self,
+        method: str,
+        path: str,
+        body: bytes | None,
+        extra: dict[str, str] | None = None,
+        seen: Callable[[Response], None] | None = None,
     ) -> Response:
         headers = {"Authorization": f"Bearer {self.settings.token}", **(extra or {})}
-        return self.client.call(method, path, body, headers)
+        return self.client.call(method, path, body, headers, seen)
 
     def provision_body(self, body: bytes, extra: dict[str, str] | None = None) -> Response:
         return self._call("POST", "/internal/provision", body, extra)
 
     def provision(self, team: Team, extra: dict[str, str] | None = None) -> Response:
+        self.gone.pop(team.team_id, None)
         response = self.provision_body(team.body, extra)
         if _accepted(response):
             self.held[team.team_id] += 1
@@ -171,10 +186,15 @@ class Instance:
 
     def status(self, team_id: str | None, extra: dict[str, str] | None = None) -> Response:
         query = "" if team_id is None else f"?team_id={team_id}"
-        response = self._call("GET", f"/internal/status{query}", None, extra)
-        self._no_secrets(response)
+        # Every attempt is searched: an answer that is retried has been sent all the same.
+        response = self._call("GET", f"/internal/status{query}", None, extra, self._no_secrets)
         if not extra:  # what a header does to an answer is `headers.identity_ignored`'s rule
             self._shape(team_id, response)
+            if team_id in self.gone and response.status != 404:
+                self.late.setdefault(
+                    self.gone[team_id],
+                    f"status of an absent team answered {response}; expected 404",
+                )
         return response
 
     def _no_secrets(self, response: Response) -> None:
@@ -212,6 +232,7 @@ class Instance:
         if _accepted(response):
             del self.held[team_id]
             self.ready.discard(team_id)
+            self.gone[team_id] = "teardown.removes"
         return response
 
     def observed(self, team_id: str) -> tuple[int | None, str | None]:
@@ -317,7 +338,8 @@ def _headers(response: Response) -> dict[str, list[str]]:
 def _refused(
     instance: Instance, method: str, path: str, body: bytes | None, team: Team | None = None
 ) -> None:
-    """§4.6: 401, an empty body, and the same response whatever was wrong with the credential.
+    """§4.6: 401, an empty body, and the same response whatever was wrong with the credential:
+    status line, header names and, where sent, the WWW-Authenticate value.
 
     `team` is the one the call names: its identity headers must not stand in for the token.
     """
@@ -337,32 +359,21 @@ def _refused(
         ("identity headers and no Authorization header", None, identity),
         ("identity headers and a wrong token", wrong, identity),
     ]
-    answers: list[tuple[str, str, dict[str, list[str]]]] = []
-    varying = {"date"}  # moves with the clock, whatever was sent
+    answers: list[tuple[str, tuple[object, ...]]] = []
     for label, value, extra in variants:
         headers = extra if value is None else {**extra, "Authorization": value}
         where = f"{method} {path.partition('?')[0]} with {label}"
-        pair: list[dict[str, list[str]]] = []
-        for _ in range(2):
-            response = instance.client.call(method, path, body, headers)
-            _expect(response.status == 401, f"{where} answered {response}; expected 401")
-            _expect(not response.body, f"{where}: the 401 has a body; it must be empty")
-            pair.append(_headers(response))
-            answers.append((where, response.reason, pair[-1]))
-        one, two = pair
-        # A header that differs between two identical requests (a request id, the worker that
-        # answered) says nothing about the credential. A challenge is the answer to it.
-        differs = {name for name in one.keys() | two.keys() if one.get(name) != two.get(name)}
-        varying |= differs - {"www-authenticate"}
-
-    def kept(headers: dict[str, list[str]]) -> dict[str, list[str]]:
-        return {name: value for name, value in headers.items() if name not in varying}
-
-    _, reason, reference = answers[0]
-    for where, said, seen in answers:
+        response = instance.client.call(method, path, body, headers)
+        _expect(response.status == 401, f"{where} answered {response}; expected 401")
+        _expect(not response.body, f"{where}: the 401 has a body; it must be empty")
+        sent = _headers(response)
+        answers.append((where, (response.reason, sorted(sent), sent.get("www-authenticate"))))
+    reference = answers[0][1]
+    for where, seen in answers:
         _expect(
-            said == reason and kept(seen) == kept(reference),
-            f"{where}: the 401 differs from the one for a wrong token, a hint why",
+            seen == reference,
+            f"{where}: the 401 differs from the one for a wrong token in its status line, header "
+            "names or WWW-Authenticate, a hint why",
         )
 
 
@@ -380,7 +391,7 @@ def _teardown_of(team_id: str) -> bytes:
 
 def _credential_provision(instance: Instance) -> None:
     team = instance.mock.new_team()
-    control = instance.observed(str(uuid.uuid4()))
+    control = instance.observed(instance.stranger())
     _refused(instance, "POST", "/internal/provision", team.body, team)
     _expect(
         instance.observed(team.team_id) == control,
@@ -409,7 +420,6 @@ def _credential_teardown(instance: Instance) -> None:
     starting = _accepted_team(instance)
     held = instance.observed(starting.team_id)[0]
     _refused(instance, "POST", "/internal/teardown", _teardown_of(starting.team_id), starting)
-    instance.ready.discard(starting.team_id)  # what a refused call did to it is judged here
     _expect(
         not (held == 200 and instance.observed(starting.team_id)[0] == 404),
         "a refused teardown call still removed the team",
@@ -417,7 +427,6 @@ def _credential_teardown(instance: Instance) -> None:
     team, _ = instance.ready_team()
     before = instance.observed(team.team_id)
     _refused(instance, "POST", "/internal/teardown", _teardown_of(team.team_id), team)
-    instance.ready.discard(team.team_id)
     _expect(
         instance.observed(team.team_id) == before,
         "a refused teardown call still removed or changed the team",
@@ -492,7 +501,7 @@ def _status_team(instance: Instance) -> None:
 
 
 def _status_unknown_team(instance: Instance) -> None:
-    response = instance.status(str(uuid.uuid4()))
+    response = instance.status(instance.stranger())
     _expect(response.status == 404, f"status of a never-provisioned team answered {response}")
 
 
@@ -505,10 +514,6 @@ def _status_summary(instance: Instance) -> None:
         for team_id, calls in instance.held.items()
         if calls == 1
     }
-    _expect(
-        all(instance.observed(team_id)[0] == 200 for team_id in instance.ready),
-        "a team that was ready and never torn down is gone",
-    )
     response = instance.status(None)
     listed = response.object().get("teams")
     _expect(
@@ -544,29 +549,50 @@ def _status_no_secrets(instance: Instance) -> None:
         instance.status(None)
 
 
-def _lost(instance: Instance) -> str:
-    """§4.3-§4.5: a team that got ready and was never torn down is still there at the end."""
-    if any(instance.status(team_id).status != 200 for team_id in sorted(instance.ready)):
-        return "a team that was ready and never torn down was gone at the end of the run"
-    listed = [team_id for team_id, _ in _entries(instance.status(None))]
-    if any(instance.held[t] == 1 and listed.count(t) != 1 for t in instance.ready):
-        return "a ready team that was never torn down is missing from the summary at the end"
-    return ""
+def _reconcile(instance: Instance) -> None:
+    """What still holds once every team of the run has come and gone (§4.3-§4.5).
+
+    A team torn down is still absent; a team that got ready and was never torn down is still ready,
+    by itself and in the summary.
+    """
+    for team_id in [t for t, check in instance.gone.items() if check == "teardown.removes"]:
+        instance.status(team_id)  # `Instance.status` notes an answer other than 404
+        if "teardown.removes" in instance.late:
+            break
+    for team_id in sorted(instance.ready):
+        answer = _answer(instance.status(team_id))
+        repeating = answer == (200, "provisioning") and instance.becomes_ready(team_id, [])
+        if answer != (200, "ready") and not repeating:
+            instance.late.setdefault(
+                "status.summary",
+                "a team that was ready and never torn down was not ready at the end of the run",
+            )
+            return
+    entries = _entries(instance.status(None))
+    for team_id in instance.ready:
+        if [state for entry, state in entries if entry == team_id] != ["ready"]:
+            instance.late.setdefault(
+                "status.summary",
+                "a ready team that was never torn down is not listed once, as ready, at the end",
+            )
+            return
 
 
 # --- teardown ----------------------------------------------------------------------------
 
 
 def _teardown_removes(instance: Instance) -> None:
+    control = instance.stranger()
+    absent = instance.observed(control)  # asked before the run has torn anything down
     team, _ = instance.ready_team()
-    control = str(uuid.uuid4())
+    instance.ready_team()  # so that the target is not the newest team the instance holds
     response = instance.teardown(team.team_id)
     _expect(
         _answer(response) == (200, "removed"),
         f'teardown answered {response}; expected 200 {{"state": "removed"}}',
     )
     _expect(
-        instance.observed(team.team_id) == instance.observed(control),
+        instance.observed(team.team_id) == absent,
         "status still knows the team after its teardown",
     )
     _expect(
@@ -603,7 +629,7 @@ def _teardown_idempotent(instance: Instance) -> None:
         )
 
     settled = state()
-    stranger = str(uuid.uuid4())
+    stranger = instance.stranger()
     for label, team_id in (
         ("a second teardown of a team", team.team_id),
         ("a teardown of a never-provisioned team", stranger),
@@ -611,7 +637,7 @@ def _teardown_idempotent(instance: Instance) -> None:
         again = instance.teardown(team_id)
         _expect(_answer(again) == _answer(first), f"{label} answered {again}, the first {first}")
         _expect(state() == settled, f"{label} changed the state of a team")
-    control = str(uuid.uuid4())
+    control = instance.stranger()
     _expect(
         (instance.observed(stranger), instance.listed(stranger))
         == (instance.observed(control), instance.listed(control)),
@@ -727,12 +753,12 @@ def _headers_identity_ignored(instance: Instance) -> None:
     named, _ = instance.ready_team()  # also shows that a plain provision works
 
     team = instance.mock.new_team()
-    stranger = str(uuid.uuid4())
+    stranger = instance.stranger()
     response = instance.provision(team, {"X-Team-Id": stranger})
     _expect(
         _accepted(response)
         and instance.becomes_ready(team.team_id, [])
-        and instance.observed(stranger) == instance.observed(str(uuid.uuid4())),
+        and instance.observed(stranger) == instance.observed(instance.stranger()),
         "provision took the team from X-Team-Id instead of the body",
     )
 
@@ -1007,7 +1033,7 @@ def run_checks(
                 results += _blocked((name,), stuck)
             else:
                 results.append(_judge(name, check, instance))
-        lost = _lost(instance)
+        _reconcile(instance)
         if verdict:
             results[1:1] = verdict()  # listed after health, judged once nothing else can arrive
         results = [
@@ -1016,10 +1042,11 @@ def run_checks(
             else r
             for r in results
         ]
-        # A team gone under a run that already failed is most likely that failure's doing.
-        if lost and all(r.outcome is not Outcome.FAIL for r in results):
+        if all(r.outcome is not Outcome.FAIL for r in results):
             results = [
-                Result(r.name, Outcome.FAIL, lost) if r.name == "status.summary" else r
+                Result(r.name, Outcome.FAIL, instance.late[r.name])
+                if r.name in instance.late
+                else r
                 for r in results
             ]
     return results

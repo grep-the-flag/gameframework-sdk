@@ -1,7 +1,8 @@
 """A small in-process minigame for the contract harness's own tests.
 
 With no violation named it follows sdk-contract-v1.md §4 and §5. Each violation is one named switch
-that breaks one rule. Some switches are behaviour the contract allows instead: `flaky_*`,
+that breaks one rule. Some switches are behaviour the contract allows instead: `flaky_*` (one of
+them cuts an answer off half way),
 `request_id_401`, `bearer_challenge_401`, `worker_header_401`, `distinct_404_bodies`,
 `callback_chunked`, `callback_escaped_token`, `callback_expects_continue` and
 `validates_callback_route`.
@@ -67,6 +68,7 @@ class FixtureMinigame:
         self.gone: set[str] = set()
         self.failures_left = 4
         self.refusals = 0
+        self.doomed: set[str] = set()
         self.faulted: set[tuple[str, str, bytes]] = set()
         self.requests: list[tuple[str, str, bytes, str | None]] = []
         self.arrivals: list[float] = []
@@ -98,9 +100,12 @@ class FixtureMinigame:
                     self.send_response(status, more.pop(":reason", None))
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))
+                    cut = more.pop(":cut", None)
                     for name, value in more.items():
                         self.send_header(name, value)
                     self.end_headers()
+                    if cut:
+                        data, self.close_connection = data[: len(data) // 2], True
                     self.wfile.write(data)
                 except OSError:
                     pass
@@ -155,8 +160,15 @@ class FixtureMinigame:
         ):
             if f"{endpoint}_acts_before_auth" in self.broken:
                 self.dispatch(endpoint, call, query, headers)
+            if endpoint == "teardown" and "refused_teardown_removes_later" in self.broken:
+                named = (_object(body) or {}).get("team_id")
+                if isinstance(named, str):
+                    self.doomed.add(named)
             return (401, *self.refusal(endpoint, authorization))
-        return self.dispatch(endpoint, call, query, headers)
+        answer = self.dispatch(endpoint, call, query, headers)
+        if "flaky_cut" in self.broken and self.first_time(f"cut {call}"):
+            return (*answer[:2], {":cut": "yes"})
+        return answer
 
     def dispatch(
         self,
@@ -164,7 +176,7 @@ class FixtureMinigame:
         call: tuple[str, str, bytes],
         query: dict[str, str],
         headers: dict[str, str],
-    ) -> tuple[int, Any]:
+    ) -> tuple[Any, ...]:
         hint = headers.get("X-Team-Id")
         if endpoint == "provision":
             return self.provision(call, hint)
@@ -220,10 +232,13 @@ class FixtureMinigame:
         if "worker_header_401" in self.broken:
             with self.lock:
                 self.refusals += 1
-                headers["X-Worker"] = str(self.refusals % 2)
+                headers["X-Worker"] = str((self.refusals - 1) // 2 % 2)  # two in a row each
         if f"{endpoint}_401_hint_with_request_id" in self.broken:
             hint = "" if value is None else ' error="invalid_token",'
             headers["WWW-Authenticate"] = f'Bearer{hint} request="{uuid.uuid4()}"'
+        if f"{endpoint}_401_diagnostic_header" in self.broken:
+            if value and value.startswith("Bearer ") and len(value[7:]) < len(self.token):
+                headers["X-Auth-Error"] = f"token too short, reference {uuid.uuid4()}"
         if f"{endpoint}_401_hint_reason" in self.broken:
             headers[":reason"] = "Missing Credential" if value is None else "Invalid Credential"
         if f"{endpoint}_401_hint_header" in self.broken:
@@ -371,6 +386,15 @@ class FixtureMinigame:
             return fault, None
         self.replay()
         with self.lock:
+            for doomed in self.doomed:
+                self.teams.pop(doomed, None)
+            if "removed_teams_come_back" in self.broken:
+                for other, kept in self.removed.items():
+                    if other != team_id:
+                        self.teams.setdefault(other, kept)
+            if "summary_forgets_repeated_teams" in self.broken and team_id not in self.teams:
+                for other_record in self.teams.values():
+                    other_record["hidden"] = other_record.get("repeated", False)
             if "tombstone_after_teardown" in self.broken and team_id in self.removed:
                 return 409, None
             if "tombstone_after_404" in self.broken and team_id in self.gone:
@@ -389,6 +413,9 @@ class FixtureMinigame:
                     "copies": 1,
                     "restored": restored,
                 }
+                if "older_teams_turn_to_error" in self.broken:
+                    for other in list(self.teams)[:-4]:
+                        self.teams[other]["broken"] = True
                 if "evicts_older_teams" in self.broken:
                     for other in list(self.teams)[:-4]:
                         del self.teams[other]
@@ -461,7 +488,7 @@ class FixtureMinigame:
 
     def status(
         self, call: tuple[str, str, bytes], team_id: str | None, hint: str | None
-    ) -> tuple[int, Any]:
+    ) -> tuple[Any, ...]:
         if "status_trusts_header" in self.broken and hint:
             team_id = hint
         if "status_header_fallback" in self.broken and team_id is None and hint:
@@ -482,6 +509,10 @@ class FixtureMinigame:
         with self.lock:
             record = self.teams.get(team_id)
         if record is None:
+            if "absent_204_after_teardown" in self.broken and self.removed:
+                return 204, None
+            if "absent_200_error_after_teardown" in self.broken and self.removed:
+                return 200, {"team_id": team_id, "state": "error"}
             if "unknown_team_200" in self.broken:
                 return 200, {"team_id": team_id, "state": "error"}
             if "absent_409_after_teardown" in self.broken and self.removed:
@@ -502,6 +533,12 @@ class FixtureMinigame:
             return 409, None
         if record.pop("vanish_once", False):
             return 404, None
+        rewards = record["data"]["rewards"]
+        spilled = {"detail": {"loot": [e["value"] for e in rewards.values()]}, "trace": "x" * 4000}
+        if "status_503_leaks_reward" in self.broken and self.first_time(f"spill {call}"):
+            return 503, spilled
+        if "cut_status_leaks_reward" in self.broken and self.first_time(f"spill {call}"):
+            return 200, spilled, {":cut": "yes"}
         state = self.state_of(record)
         if "status_404_until_ready" in self.broken and state != "ready":
             return 404, None
@@ -547,6 +584,9 @@ class FixtureMinigame:
             known = team_id in self.teams
             again = not known and team_id in self.removed
             never = not known and team_id not in self.removed
+            if known and "teardown_only_latest_team" in self.broken:
+                if team_id != list(self.teams)[-1]:
+                    return 200, {"state": "removed"}
             if again and "second_teardown_404" in self.broken:
                 return 404, None
             if never and "unknown_teardown_404" in self.broken:

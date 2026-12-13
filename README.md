@@ -5,9 +5,15 @@ Contract schemas, contract test suites, framework mock, and reusable CI workflow
 
 `gameframework-contract-check` plays the framework's side of the HTTP contract (sdk-contract-v1.md
 §4 and §5) against a running minigame: the four lifecycle endpoints, idempotent provision and
-teardown, the management credential (a `401` has an empty body and is the same response whatever
-was wrong, and player identity headers do not replace the token), the error and retry semantics of §4.6, and for a `solve_mode: callback` game that the
-solve is reported to the URL and with the token the team was handed, once per team.
+teardown, the management credential, the error and retry semantics of §4.6, and for a
+`solve_mode: callback` game that the solve is reported to the URL and with the token the team was
+handed, once per team. It also checks that
+
+- a `401` has an empty body and, whatever was wrong with the credential, the same status line, the
+  same header names and, where one is sent, the same `WWW-Authenticate` value (other header values
+  may differ), and that player identity headers do not replace the token;
+- after a teardown the team answers `404`, also when it was not the newest team;
+- every other team that got ready is still ready, by itself and in the summary, when the run ends.
 
 It prints one line per check (`PASS`, `FAIL` or `BLOCKED`, meaning it could not be judged) and exits
 `0` only when every check passed, `1` otherwise, `2` when the run could not start.
@@ -63,8 +69,43 @@ manifest using `password` or `ssl_cert` is refused.
 
 ### Not checked
 
-The isolation suite and hardening rules of §4.1, file modes of tokens, logs, the runtime profile and
-network rules, how the game installs or embeds rewards, the callback's retry after a `5xx` and stop
-after a `4xx` (§5.3), a teardown racing a provision, and recovery after a restart that lost state.
-A report sent again after the run has ended cannot be seen. A passing run is not a registry
-admission.
+A passing run means the checks above found nothing. It is not a registry admission, and a game can
+pass while being wrong in any of these ways.
+
+Isolation and hardening:
+
+- whether one team can reach another team's data or account;
+- the permissions of the token files, what the game writes to its logs, the runtime profile and the
+  network rules;
+- tokens or reward values that appear anywhere but in status answers.
+
+Rewards and the callback:
+
+- whether the game installs or embeds a reward at all: a key or flag it ignores passes;
+- the reward types `password` and `ssl_cert`: a manifest using one is refused, not checked;
+- whether the callback is retried after a `5xx` and given up after a `4xx`;
+- a report sent again after the run has ended;
+- a callback sent to the right path with a doubled leading slash (`//api/v1/callback/solved`)
+  counts as correct.
+
+Provision payloads:
+
+- a reward that claims the other direction or another type than the manifest declares, and whose
+  value fits what it claims, may be accepted without the check noticing;
+- a reward value of the wrong kind, other than a missing or `null` one (a number as a public key);
+- a callback `url` or `token`, or a player `handle`, that is present but not a usable string;
+- a team with no players, which the contract allows: every test team has two;
+- extra, unknown fields in a request or an answer: the contract does not yet say whether they are
+  allowed.
+
+Lifecycle and timing:
+
+- recovery after a restart that lost state: the check has the game's address, not its container;
+- a teardown that arrives while the same team is still being provisioned;
+- a game that drops teams only once it holds more than one run leaves behind (about two dozen);
+- the answer code of provision or teardown when the request carries an `X-Team-Id` header: only
+  what the call did is checked;
+- a status query refused at the moment just before a repeated provision;
+- the first answer from health while the game is still starting: a single `401` there is not
+  noticed;
+- an answer longer than 1 MiB is read only up to that size.

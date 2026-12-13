@@ -1,11 +1,13 @@
 """One lifecycle call as the framework makes it (sdk-contract-v1.md §4.6).
 
 A 5xx, a timeout or a refused or dropped connection is transient: the identical call is repeated
-with exponential backoff. Any 2xx, 3xx or 4xx is an answer and ends the call at once.
+with exponential backoff. Any 2xx, 3xx or 4xx is an answer and ends the call at once. An answer
+cut off before its declared length is a dropped connection.
 """
 
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from http.client import HTTPConnection, HTTPException
 from typing import cast
@@ -49,11 +51,21 @@ class Response:
 
 
 def origin(base_url: str) -> tuple[str, int]:
-    """Host and port of a plain-HTTP origin; lifecycle endpoints have no TLS (§4.1)."""
-    parts = urlsplit(base_url)
-    if parts.scheme != "http" or not parts.hostname or parts.path not in ("", "/"):
-        raise ValueError(f"not a plain http://host[:port] origin: {base_url!r}")
-    return parts.hostname, parts.port or 80
+    """Host and port of a plain-HTTP origin; lifecycle endpoints have no TLS (§4.1).
+
+    The message never repeats what was passed: a URL can carry a password.
+    """
+    try:
+        parts = urlsplit(base_url)
+        plain = parts.scheme == "http" and parts.path in ("", "/") and "@" not in parts.netloc
+        if plain and parts.hostname and not {"?", "#"} & set(base_url):
+            return parts.hostname, parts.port or 80
+    except ValueError:  # its own message quotes the input
+        pass
+    raise ValueError(
+        "--base-url is not a plain http://host[:port] origin "
+        "without user, password, query or fragment"
+    )
 
 
 class Client:
@@ -72,17 +84,29 @@ class Client:
             answer = connection.getresponse()
             received = tuple(sorted((name.lower(), value) for name, value in answer.getheaders()))
             body = answer.read(_BODY_LIMIT)
+            if answer.length and len(body) < _BODY_LIMIT:  # the connection ended early
+                return Response(None, body, failure="IncompleteRead")
             return Response(answer.status, body, headers=received, reason=answer.reason)
         except (OSError, HTTPException) as error:
             return Response(None, failure=type(error).__name__)
         finally:
             connection.close()
 
-    def call(self, method: str, path: str, body: bytes | None, headers: dict[str, str]) -> Response:
-        """Up to `ATTEMPTS` attempts while the outcome is transient."""
-        for attempt in range(1, ATTEMPTS):
+    def call(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None,
+        headers: dict[str, str],
+        seen: Callable[[Response], None] | None = None,
+    ) -> Response:
+        """Up to `ATTEMPTS` attempts while the outcome is transient; `seen` gets each answer."""
+        attempt = 1
+        while True:
             response = self.send(method, path, body, headers)
-            if not response.transient:
+            if seen:
+                seen(response)
+            if not response.transient or attempt == ATTEMPTS:
                 return replace(response, attempts=attempt)
             time.sleep(self.retry_delay * 2 ** (attempt - 1))
-        return replace(self.send(method, path, body, headers), attempts=ATTEMPTS)
+            attempt += 1

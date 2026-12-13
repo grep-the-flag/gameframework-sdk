@@ -128,7 +128,11 @@ def _solver(command: str, base_url: str, timeout: float) -> Solve:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
-    args = parser.parse_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        # Names only: a value may be a password that was meant for somewhere else.
+        named = " ".join(a.split("=", 1)[0] for a in unknown if a.startswith("-"))
+        parser.error(f"unrecognized arguments: {named or '(values not shown)'}")
     if args.callback_bind in _WILDCARDS and not args.callback_host:
         parser.error("--callback-host is needed: a wildcard --callback-bind cannot be called")
     try:
