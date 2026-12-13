@@ -59,6 +59,7 @@ class FixtureMinigame:
         self.removed: dict[str, dict[str, Any]] = {}
         self.stale: list[str] = []
         self.reported: list[str] = []
+        self.lost = False
         self.faulted: set[tuple[str, str, bytes]] = set()
         self.requests: list[tuple[str, str, bytes, str | None]] = []
         self.arrivals: list[float] = []
@@ -130,7 +131,7 @@ class FixtureMinigame:
             return 404, None
         authorization = headers.get("Authorization")
         call = (method, target, body)
-        if not self.authorized(endpoint, authorization):
+        if not (self.authorized(endpoint, authorization) or self.open_path(endpoint, query, body)):
             if f"{endpoint}_acts_before_auth" in self.broken:
                 self.dispatch(endpoint, call, query, headers)
             return 401, self.refusal(endpoint, authorization)
@@ -159,6 +160,17 @@ class FixtureMinigame:
         return value is not None and hmac.compare_digest(
             value.encode(), f"Bearer {self.token}".encode()
         )
+
+    def open_path(self, endpoint: str, query: dict[str, str], body: bytes) -> bool:
+        """A handler that only authenticates on some of its paths."""
+        if "status_known_team_no_auth" in self.broken and endpoint == "status":
+            return query.get("team_id") in self.teams
+        named = (_object(body) or {}).get("team_id")
+        if "provision_known_team_no_auth" in self.broken and endpoint == "provision":
+            return named in self.teams
+        if "teardown_unknown_team_no_auth" in self.broken and endpoint == "teardown":
+            return _is_uuid(named) and named not in self.teams
+        return False
 
     def refusal(self, endpoint: str, value: str | None) -> dict[str, Any] | str:
         if f"{endpoint}_401_diagnostics" in self.broken and value and value.startswith("Bearer "):
@@ -297,6 +309,10 @@ class FixtureMinigame:
         fault = self.fault(call)
         if fault is not None:
             return fault, None
+        if "first_status_409" in self.broken and team_id in self.teams:
+            if not self.teams[team_id].get("polled"):
+                self.teams[team_id]["polled"] = True
+                return 409, None
         if team_id is None:
             return 200, self.summary()
         with self.lock:
@@ -350,6 +366,9 @@ class FixtureMinigame:
                         self.stale.append(team_id)
                 if "teardown_removes_all" in self.broken:
                     self.teams.clear()
+        if "callback_on_teardown" in self.broken and known:
+            callback = self.removed[team_id]["data"]["callback"]
+            self.post(callback["url"], {"token": callback["token"]})
         if "teardown_204" in self.broken:
             return 204, None
         return 200, {"state": "removed"}
@@ -368,7 +387,11 @@ class FixtureMinigame:
             record = self.teams.get(team_id)
             if record is None:
                 return 404, None
+            if "callback_lost_first_win" in self.broken and not self.lost:
+                self.lost = True
+                return 200, {"solved": True}
             first_time = team_id not in self.reported
+            earlier = [self.teams[t] for t in dict.fromkeys(self.reported) if t != team_id]
             if "callback_global_latch" in self.broken:
                 first_time = not self.reported
             self.reported.append(team_id)
@@ -380,7 +403,11 @@ class FixtureMinigame:
             return 200, {"solved": True}
         if "callback_reuses_first_team" in self.broken:
             record = first_team
-        targets = everyone if "callback_broadcast" in self.broken else [record]
+        targets = [record]
+        if "callback_broadcast" in self.broken and len(self.reported) == 1:
+            targets = everyone
+        if "callback_resends_on_next_solve" in self.broken:
+            targets = [*earlier, record]
         for target in targets:
             callback = target["data"]["callback"]
             url: str = callback["url"]

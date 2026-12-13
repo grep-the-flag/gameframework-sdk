@@ -192,6 +192,10 @@ VIOLATIONS: list[tuple[str, set[str], set[str]]] = [
     ("teardown_no_auth", {"credential.teardown"}, set()),
     ("teardown_prefix_token", {"credential.teardown"}, set()),
     ("teardown_acts_before_auth", {"credential.teardown"}, set()),
+    ("provision_known_team_no_auth", {"credential.provision"}, set()),
+    ("status_known_team_no_auth", {"credential.status"}, set()),
+    ("teardown_unknown_team_no_auth", {"credential.teardown"}, set()),
+    ("first_status_409", {"provision.ready"}, set()),
     ("provision_200", {"provision.accepted"}, set()),
     ("provision_state_ready", {"provision.accepted"}, set()),
     ("provision_never_ready", {"provision.ready"}, NEED_READY),
@@ -241,6 +245,9 @@ CALLBACK_VIOLATIONS: list[tuple[str, set[str], set[str]]] = [
     ("callback_retries_after_ack", {"callback.once"}, set()),
     ("callback_global_latch", {"callback.second_team"}, set()),
     ("callback_reuses_first_team", {"callback.second_team"}, set()),
+    ("callback_lost_first_win", {"callback.delivery"}, _SILENT),
+    ("callback_resends_on_next_solve", {"callback.once"}, set()),
+    ("callback_on_teardown", {"callback.not_before_solve"}, set()),
 ]
 
 

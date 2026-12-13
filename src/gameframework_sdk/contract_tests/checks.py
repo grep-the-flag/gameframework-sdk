@@ -144,7 +144,7 @@ class Instance:
         return self._call("POST", "/internal/teardown", body, extra)
 
     def teardown(self, team_id: str, extra: dict[str, str] | None = None) -> Response:
-        return self.teardown_body(json.dumps({"team_id": team_id}).encode(), extra)
+        return self.teardown_body(_teardown_of(team_id), extra)
 
     def observed(self, team_id: str) -> tuple[int | None, str | None]:
         return _answer(self.status(team_id))
@@ -235,6 +235,18 @@ def _refused(instance: Instance, method: str, path: str, body: bytes | None) -> 
         )
 
 
+def _accepted_team(instance: Instance) -> Team:
+    """A team the instance holds state for, whether or not it is ready yet."""
+    team = instance.mock.new_team()
+    if not _accepted(instance.provision(team)):
+        raise CheckBlocked("provision was not accepted; see provision.accepted")
+    return team
+
+
+def _teardown_of(team_id: str) -> bytes:
+    return json.dumps({"team_id": team_id}).encode()
+
+
 def _credential_provision(instance: Instance) -> None:
     team = instance.mock.new_team()
     control = instance.observed(str(uuid.uuid4()))
@@ -243,22 +255,25 @@ def _credential_provision(instance: Instance) -> None:
         instance.observed(team.team_id) == control,
         "a refused provision call still created state for its team",
     )
+    # A repeat for a team the instance already holds may take another path through the game.
+    _refused(instance, "POST", "/internal/provision", _accepted_team(instance).body)
 
 
 def _credential_status(instance: Instance) -> None:
-    _refused(instance, "GET", f"/internal/status?team_id={uuid.uuid4()}", None)
+    for team_id in (_accepted_team(instance).team_id, str(uuid.uuid4())):
+        _refused(instance, "GET", f"/internal/status?team_id={team_id}", None)
     _refused(instance, "GET", "/internal/status", None)
 
 
 def _credential_teardown(instance: Instance) -> None:
     team, _ = instance.ready_team()
     before = instance.observed(team.team_id)
-    body = json.dumps({"team_id": team.team_id}).encode()
-    _refused(instance, "POST", "/internal/teardown", body)
+    _refused(instance, "POST", "/internal/teardown", _teardown_of(team.team_id))
     _expect(
         instance.observed(team.team_id) == before,
         "a refused teardown call still removed or changed the team",
     )
+    _refused(instance, "POST", "/internal/teardown", _teardown_of(str(uuid.uuid4())))
 
 
 # --- provision ---------------------------------------------------------------------------
@@ -274,10 +289,7 @@ def _provision_accepted(instance: Instance) -> None:
 
 
 def _provision_ready(instance: Instance) -> None:
-    team = instance.mock.new_team()
-    if not _accepted(instance.provision(team)):
-        raise CheckBlocked("provision was not accepted; see provision.accepted")
-    instance.await_ready(team.team_id)
+    instance.await_ready(_accepted_team(instance).team_id)
 
 
 def _repeats_like(instance: Instance, team: Team, first: Response) -> None:
@@ -550,8 +562,14 @@ _CALLBACK_CHECKS = (
 )
 
 
-def _callback(instance: Instance, listener: CallbackListener, solve: Solve) -> list[Result]:
-    """One scenario, four judgements: team A wins twice over, then team B wins."""
+def _callback(
+    instance: Instance, listener: CallbackListener, solve: Solve
+) -> tuple[list[Result], Callable[[], bool] | None]:
+    """One scenario, four judgements: team A wins twice over, then team B wins.
+
+    Also returns a probe for the end of the run: whether a callback has arrived since for a team
+    that nobody solved.
+    """
     settings = instance.settings
     results = {
         name: Result(name, Outcome.BLOCKED, "no correct delivery for the first team")
@@ -560,6 +578,12 @@ def _callback(instance: Instance, listener: CallbackListener, solve: Solve) -> l
 
     def judge(name: str, failure: str) -> None:
         results[name] = Result(name, Outcome.FAIL if failure else Outcome.PASS, failure)
+
+    def stray(count: int) -> str:
+        return (
+            f"{count} request(s) were not a POST to the solving team's callback.url "
+            "with exactly its token"
+        )
 
     first, _ = instance.ready_team()
     second, _ = instance.ready_team()
@@ -571,8 +595,18 @@ def _callback(instance: Instance, listener: CallbackListener, solve: Solve) -> l
         solve(first, first.players[0])
     except SolveFailed as error:
         judge("callback.delivery", str(error))
-        return list(results.values())
-    listener.wait_for(lambda received: len(received) > early, settings.callback_timeout)
+        return list(results.values()), None
+    listener.wait_for(
+        lambda received: any(d.reports(first) for d in received[early:]),
+        settings.callback_timeout,
+    )
+    # The first win has to be reported before anyone else wins: a team may have only one winner.
+    received = listener.received()[early:]
+    if not any(d.reports(first) for d in received):
+        silent = f"no callback within {settings.callback_timeout:g} s of the first win"
+        judge("callback.delivery", stray(len(received)) if received else silent)
+        return list(results.values()), None
+
     second_player_failure = ""
     try:
         solve(first, first.players[1])
@@ -580,42 +614,49 @@ def _callback(instance: Instance, listener: CallbackListener, solve: Solve) -> l
         second_player_failure = str(error)
     time.sleep(settings.quiet_window)
 
-    received = listener.received()[early:]
-    correct = [d for d in received if d.reports(first)]
-    if not received:
-        judge("callback.delivery", f"no callback within {settings.callback_timeout:g} s")
-    else:
-        stray = len(received) - len(correct)
-        judge(
-            "callback.delivery",
-            f"{stray} request(s) were not a POST to the solving team's callback.url "
-            "with exactly its token"
-            if stray
-            else "",
-        )
-    if not correct:
-        return list(results.values())
-    judge(
-        "callback.once",
-        second_player_failure
-        or (f"the team's solve was reported {len(correct)} times" if len(correct) > 1 else ""),
-    )
-
     mark = len(listener.received())
+    second_team_failure = ""
     try:
         solve(second, second.players[0])
     except SolveFailed as error:
-        judge("callback.second_team", str(error))
-        return list(results.values())
-    listener.wait_for(
-        lambda later: any(d.concerns(second) for d in later[mark:]), settings.callback_timeout
+        second_team_failure = str(error)
+    else:
+        listener.wait_for(
+            lambda later: any(d.concerns(second) for d in later[mark:]), settings.callback_timeout
+        )
+        time.sleep(settings.quiet_window)
+
+    ledger = listener.received()
+    end = len(ledger)
+    while_first, while_second = ledger[early:mark], ledger[mark:]
+    of_first = sum(d.reports(first) for d in while_first)
+    of_second = sum(d.reports(second) for d in while_second)
+    # A's report sent again while B wins repeats A's solve when B's own report came too; when it
+    # did not, A's credentials were used in place of B's, which is `callback.second_team`'s.
+    repeats = of_first + (sum(d.reports(first) for d in while_second) if of_second else 0)
+
+    strays = sum(not d.reports(first) for d in while_first) + sum(
+        not (d.reports(first) or d.concerns(second)) for d in while_second
     )
-    time.sleep(settings.quiet_window)
-    about_second = [d for d in listener.received()[mark:] if d.concerns(second)]
+    judge("callback.delivery", stray(strays) if strays else "")
+    judge(
+        "callback.once",
+        second_player_failure
+        or (f"the first team's solve was reported {repeats} times" if repeats > 1 else ""),
+    )
     # No more often than the first team's, so that a game repeating itself fails only `once`.
-    good = 0 < len(about_second) <= len(correct) and all(d.reports(second) for d in about_second)
-    judge("callback.second_team", "" if good else "the second team's solve was not reported")
-    return list(results.values())
+    good = 0 < of_second <= of_first and all(
+        d.reports(second) for d in while_second if d.concerns(second)
+    )
+    judge(
+        "callback.second_team",
+        second_team_failure or ("" if good else "the second team's solve was not reported"),
+    )
+
+    def unsolicited() -> bool:
+        return any(not (d.concerns(first) or d.concerns(second)) for d in listener.received()[end:])
+
+    return list(results.values()), unsolicited
 
 
 # --- the run -----------------------------------------------------------------------------
@@ -729,11 +770,13 @@ def run_checks(
             return [Result("health", Outcome.FAIL, unreachable), *_blocked(others, unreachable)]
         results = [_judge("health", _health, instance)]
         stuck = _no_ready_team(instance)
+        unsolicited: Callable[[], bool] | None = None
         if listener and solve:
             try:
                 if stuck:
                     raise CheckBlocked(stuck)
-                results += _callback(instance, listener, solve)
+                judged, unsolicited = _callback(instance, listener, solve)
+                results += judged
             except CheckBlocked as blocked:
                 results += _blocked(_CALLBACK_CHECKS, str(blocked))
         for name, check in _CHECKS:
@@ -741,4 +784,12 @@ def run_checks(
                 results += _blocked((name,), stuck)
             else:
                 results.append(_judge(name, check, instance))
+        if unsolicited and unsolicited():
+            # Teams of the later checks were never solved: a report for one is as wrong as an
+            # early one.
+            late = "a callback arrived for a team nobody had solved"
+            results = [
+                Result(r.name, Outcome.FAIL, late) if r.name == "callback.not_before_solve" else r
+                for r in results
+            ]
     return results
