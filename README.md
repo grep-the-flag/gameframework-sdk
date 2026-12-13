@@ -5,9 +5,9 @@ Contract schemas, contract test suites, framework mock, and reusable CI workflow
 
 `gameframework-contract-check` plays the framework's side of the HTTP contract (sdk-contract-v1.md
 §4 and §5) against a running minigame: the four lifecycle endpoints, idempotent provision and
-teardown, the management credential, the error and retry semantics of §4.6, and for a
-`solve_mode: callback` game that the solve is reported to the URL and with the token the team was
-handed, once per team.
+teardown, the management credential (a `401` has an empty body and is the same response whatever
+was wrong), the error and retry semantics of §4.6, and for a `solve_mode: callback` game that the
+solve is reported to the URL and with the token the team was handed, once per team.
 
 It prints one line per check (`PASS`, `FAIL` or `BLOCKED`, meaning it could not be judged) and exits
 `0` only when every check passed, `1` otherwise, `2` when the run could not start.
@@ -19,20 +19,22 @@ A step for a Linux runner with Docker and `uv`, for a game whose `http.port` is 
 ```bash
 set -euo pipefail
 dir=$(mktemp -d)                                   # outside the checkout
-trap 'docker rm -f game >/dev/null 2>&1; rm -rf "$dir"' EXIT
+# A name no other job on this runner can hold, so that the clean-up removes only what this run made.
+name="contract-check-$(uv run --no-project python -c 'import secrets; print(secrets.token_hex(8))')"
+trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT
 
 (umask 077; uv run --no-project python -c 'import secrets; print(secrets.token_hex(32))' > "$dir/token")
 sudo install -o root -g root -m 0400 "$dir/token" "$dir/management-token"    # as §4.1 delivers it
 echo 0.0.0.0/0 > "$dir/proxy-subnets"; chmod 0644 "$dir/proxy-subnets"       # test only
 
-docker build -t game .
-docker run -d --name game \
+docker build -t "$name" .
+docker run -d --name "$name" \
   --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add SYS_CHROOT \
   --security-opt no-new-privileges \
   -v "$dir/management-token:/run/gameframework/management-token:ro" \
   -v "$dir/proxy-subnets:/run/gameframework/proxy-subnets:ro" \
   --add-host callback.test:host-gateway \
-  -p 127.0.0.1:8000:8000 game
+  -p 127.0.0.1:8000:8000 "$name"
 
 uvx --from git+https://github.com/grep-the-flag/gameframework-sdk@v0.0.4 gameframework-contract-check \
   --manifest minigame.yaml --base-url http://127.0.0.1:8000 --token-file "$dir/token" \
@@ -61,5 +63,6 @@ manifest using `password` or `ssl_cert` is refused.
 
 The isolation suite and hardening rules of §4.1, file modes of tokens, logs, the runtime profile and
 network rules, how the game installs or embeds rewards, the callback's retry after a `5xx` and stop
-after a `4xx` (§5.3), a teardown racing a provision, and `GET /internal/status` with a `team_id`
-that is not a UUID. A passing run is not a registry admission.
+after a `4xx` (§5.3), a teardown racing a provision, and recovery after a restart that lost state.
+A report sent again after the run has ended cannot be seen. A passing run is not a registry
+admission.

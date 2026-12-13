@@ -10,8 +10,11 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BufferedIOBase
 from typing import Any
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -19,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 SUPPORTED_TYPES = frozenset({"ssh_keypair", "token"})
 _CALLBACK_PATH = "/api/v1/callback/solved"
 _BACKSTOP_SECONDS = 30 * 24 * 3600  # §5.3: `exp` is set 30 days ahead
+_BODY_LIMIT = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -34,7 +38,7 @@ class Team:
     players: tuple[Player, ...]
     payload: dict[str, Any]
     secrets: tuple[str, ...]  # reward values that no status answer may carry
-    callback_path: str = ""
+    callback_url: str = ""
     callback_token: str = ""
     body: bytes = field(init=False)
 
@@ -98,7 +102,8 @@ def _reward(kind: str, direction: str) -> tuple[dict[str, Any], list[str]]:
         value = {"public_key": public}
         if direction == "produces":
             value = {"private_key": private, "public_key": public}
-            hidden += private.strip().splitlines()[1:-1]
+            # The short last line of a PEM block could turn up in any text by chance.
+            hidden += [line for line in private.strip().splitlines()[1:-1] if len(line) >= 16]
     return {"type": kind, "direction": direction, "value": value}, hidden
 
 
@@ -116,6 +121,7 @@ class FrameworkMock:
         self._signing_key = secrets.token_bytes(32)
         self._run = str(uuid.uuid4())
         self._challenge = str(uuid.uuid4())
+        self.issued: list[str] = []  # every secret handed to the game, whichever team's
 
     @property
     def calls_back(self) -> bool:
@@ -162,13 +168,13 @@ class FrameworkMock:
         ]
         payload["rewards"] = rewards
 
-        path = token = ""
+        url = token = ""
         if self.calls_back:
-            # A path per team, so that "the URL it was handed" can be observed.
-            path = f"/{secrets.token_hex(8)}{_CALLBACK_PATH}"
+            url = self.callback_base + _CALLBACK_PATH  # one route for every team (§5.3)
             token = self._callback_token(team_id)
-            payload["callback"] = {"url": self.callback_base + path, "token": token}
-        return Team(team_id, team_handle, players, payload, tuple(hidden), path, token)
+            payload["callback"] = {"url": url, "token": token}
+        self.issued += [*hidden, token] if token else hidden
+        return Team(team_id, team_handle, players, payload, tuple(hidden), url, token)
 
 
 @dataclass(frozen=True)
@@ -176,22 +182,43 @@ class Delivery:
     method: str
     path: str
     body: bytes
+    host: str  # the `Host` header
 
     def reports(self, team: Team) -> bool:
         """§5.3: `POST {callback.url}` with the token and nothing else."""
+        url = urlsplit(team.callback_url)
         try:
             sent = json.loads(self.body)
+            addressed = urlsplit(f"//{self.host}")
+            port = addressed.port or 80
         except ValueError:
             return False
         return (
             self.method == "POST"
-            and self.path == team.callback_path
+            and self.path == url.path
+            and (addressed.hostname, port) == (url.hostname, url.port or 80)
             and sent == {"token": team.callback_token}
         )
 
     def concerns(self, team: Team) -> bool:
-        """Whether this request used the team's URL or its token."""
-        return self.path == team.callback_path or team.callback_token.encode() in self.body
+        """Whether this request used the team's token."""
+        return team.callback_token.encode() in self.body
+
+
+def _body(headers: Message, stream: BufferedIOBase) -> bytes:
+    """A request body, in either of HTTP/1.1's two framings. `ValueError` for a broken one."""
+    if "chunked" not in headers.get("Transfer-Encoding", "").lower():
+        length = int(headers.get("Content-Length") or 0)
+        return stream.read(max(0, min(length, _BODY_LIMIT)))
+    body = bytearray()
+    while size := int(stream.readline(1024).split(b";")[0], 16):
+        if size < 0 or len(body) + size > _BODY_LIMIT:
+            raise ValueError("chunk size out of range")
+        body += stream.read(size)
+        stream.readline(1024)
+    while stream.readline(1024).strip():  # trailers
+        pass
+    return bytes(body)
 
 
 class CallbackListener:
@@ -203,12 +230,18 @@ class CallbackListener:
         listener = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 10
+
             def log_message(self, format: str, *args: Any) -> None:
                 pass
 
             def _record(self) -> None:
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                listener.record(Delivery(self.command, self.path, body))
+                try:
+                    body = _body(self.headers, self.rfile)
+                except ValueError:
+                    body = b""  # recorded all the same: it is a request, and no report
+                host = self.headers.get("Host", "")
+                listener.record(Delivery(self.command, self.path, body, host))
                 self.send_response(200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()

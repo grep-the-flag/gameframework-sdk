@@ -46,6 +46,7 @@ FLAG_CHECKS = [
     "reprovision.after_teardown",
     "errors.provision_payload",
     "errors.teardown_payload",
+    "errors.status_team_id",
     "headers.identity_ignored",
 ]
 CALLBACK_CHECKS = [
@@ -56,6 +57,8 @@ CALLBACK_CHECKS = [
 ]
 # Checks that cannot be judged on an instance where no team ever becomes ready.
 NEED_READY = {
+    "credential.provision",
+    "credential.status",
     "credential.teardown",
     "provision.idempotent",
     "status.team",
@@ -151,8 +154,11 @@ def test_the_slide_puzzle_fixture_is_a_valid_manifest() -> None:
         (PUZZLE, (), ["player_ssh_keypair"]),
         (PUZZLE, (), []),
         (CRON | {"provision_identity": "names"}, (), None),
-        (CRON, ("volatile_401",), None),
-        (CRON, ("opaque_401",), None),
+        (CRON, ("request_id_401",), None),
+        (CRON, ("bearer_challenge_401",), None),
+        (CRON, ("distinct_404_bodies",), None),
+        (PUZZLE, ("callback_chunked",), None),
+        (PUZZLE, ("validates_callback_route",), None),
         (CRON, ("flaky_503",), None),
         (CRON, ("flaky_drop",), None),
         (CRON, ("flaky_timeout",), None),
@@ -164,8 +170,11 @@ def test_the_slide_puzzle_fixture_is_a_valid_manifest() -> None:
         "slide-puzzle-keypair-only",
         "slide-puzzle-nothing-produced",
         "provision-identity-names",
-        "401-with-request-id",
-        "401-with-opaque-reference",
+        "401-with-a-request-id-header",
+        "401-with-a-constant-challenge",
+        "404-bodies-that-differ",
+        "chunked-callback",
+        "callback-route-validated",
         "transient-503",
         "transient-drop",
         "transient-timeout",
@@ -195,7 +204,36 @@ VIOLATIONS: list[tuple[str, set[str], set[str]]] = [
     ("provision_known_team_no_auth", {"credential.provision"}, set()),
     ("status_known_team_no_auth", {"credential.status"}, set()),
     ("teardown_unknown_team_no_auth", {"credential.teardown"}, set()),
-    ("first_status_409", {"provision.ready"}, set()),
+    ("first_status_409", {"provision.ready"}, NEED_READY),
+    ("one_status_409", {"provision.ready"}, NEED_READY),
+    ("status_503_for_one_call", {"provision.ready"}, NEED_READY),
+    ("provision_401_body", {"credential.provision"}, set()),
+    ("status_401_body", {"credential.status"}, set()),
+    ("teardown_401_body", {"credential.teardown"}, set()),
+    ("status_401_hint_header", {"credential.status"}, set()),
+    ("provision_any_scheme", {"credential.provision"}, set()),
+    ("status_bad_id_404", {"errors.status_team_id"}, set()),
+    ("unknown_teardown_creates_target", {"teardown.idempotent"}, set()),
+    ("summary_only_recent", {"status.summary"}, set()),
+    ("summary_doubles_oldest", {"status.summary"}, set()),
+    ("summary_non_uuid_entry", {"status.summary"}, set()),
+    ("repeat_drops_summary_entry", {"provision.idempotent"}, set()),
+    (
+        "summary_503_after_teardown",
+        {"status.summary"},
+        {"teardown.removes", "teardown.isolates", "teardown.idempotent"},
+    ),
+    ("status_leaks_other_team", {"status.no_secrets"}, set()),
+    ("tombstone_after_404", {"reprovision.after_teardown"}, set()),
+    ("restore_200_ready", {"reprovision.after_teardown"}, set()),
+    ("restore_204", {"reprovision.after_teardown"}, set()),
+    ("restore_bad_state", {"reprovision.after_teardown"}, set()),
+    ("accepts_missing_consumer_slot", {"errors.provision_payload"}, set()),
+    ("accepts_empty_consumer_value", {"errors.provision_payload"}, set()),
+    ("accepts_bad_token_value", {"errors.provision_payload"}, set()),
+    ("accepts_bad_second_slot", {"errors.provision_payload"}, set()),
+    ("accepts_any_direction", {"errors.provision_payload"}, set()),
+    ("accepts_bad_user_id", {"errors.provision_payload"}, set()),
     ("provision_200", {"provision.accepted"}, set()),
     ("provision_state_ready", {"provision.accepted"}, set()),
     ("provision_never_ready", {"provision.ready"}, NEED_READY),
@@ -248,6 +286,11 @@ CALLBACK_VIOLATIONS: list[tuple[str, set[str], set[str]]] = [
     ("callback_lost_first_win", {"callback.delivery"}, _SILENT),
     ("callback_resends_on_next_solve", {"callback.once"}, set()),
     ("callback_on_teardown", {"callback.not_before_solve"}, set()),
+    ("callback_wrong_authority", {"callback.delivery"}, _SILENT),
+    ("callback_repeats_second_team", {"callback.once"}, set()),
+    ("callback_replays_first_later", {"callback.once"}, set()),
+    ("callback_replays_second_later", {"callback.once"}, set()),
+    ("accepts_half_keypair", {"errors.provision_payload"}, set()),
 ]
 
 
@@ -271,6 +314,67 @@ def test_a_callback_violation_is_caught_by_the_check_that_names_it(
 ) -> None:
     results, _ = run(PUZZLE, violation)
     assert outcomes(results) == expected(PUZZLE, failed, blocked), explain(results)
+
+
+# Violations that only show while a team is still provisioning: it has to stay so long enough.
+SLOW_VIOLATIONS = [
+    ("status_ready_team_no_auth", "credential.status"),
+    ("provision_ready_team_no_auth", "credential.provision"),
+    ("teardown_unready_team_no_auth", "credential.teardown"),
+    ("repeat_status_409", "provision.idempotent"),
+    ("status_wrong_team_id_while_provisioning", "status.team"),
+    ("status_detail_string_while_provisioning", "status.team"),
+    ("status_leaks_reward_while_provisioning", "status.no_secrets"),
+]
+
+
+@pytest.mark.parametrize(
+    ("violation", "failed"), SLOW_VIOLATIONS, ids=[v[0] for v in SLOW_VIOLATIONS]
+)
+def test_a_violation_tied_to_a_provisioning_state_is_caught(violation: str, failed: str) -> None:
+    with FixtureMinigame(CRON, TOKEN, violation, ready_after=0.3) as game:
+        results = run_checks(CRON, settings(game.url))
+    assert outcomes(results) == expected(CRON, {failed}), explain(results)
+
+
+def test_a_conforming_minigame_that_takes_a_while_to_provision_passes() -> None:
+    with FixtureMinigame(CRON, TOKEN, ready_after=0.3) as game:
+        results = run_checks(CRON, settings(game.url))
+    assert outcomes(results) == expected(CRON), explain(results)
+
+
+def test_a_permanent_refusal_ends_the_wait_for_that_team() -> None:
+    _, game = run(CRON, "one_status_409")
+    polls = [
+        target
+        for method, target, _, authorization in game.requests
+        if method == "GET" and "team_id=" in target and authorization == f"Bearer {TOKEN}"
+    ]
+    assert polls.count(polls[0]) == 1
+
+
+@pytest.mark.parametrize(
+    ("manifest", "violation"),
+    [
+        (CRON, "state_echoes_token"),
+        (CRON, "state_echoes_reward"),
+        (PUZZLE, "state_echoes_callback_token"),
+    ],
+    ids=["management-token", "reward", "callback-token"],
+)
+def test_no_message_carries_a_secret_the_game_sent_back(
+    manifest: dict[str, Any], violation: str
+) -> None:
+    results, game = run(manifest, violation)
+    secrets_sent = {TOKEN}
+    for attempts in valid_bodies(game).values():
+        data = attempts[0][1]
+        secrets_sent |= {e["value"] for e in data["rewards"].values() if e["type"] == "token"}
+        if "callback" in data:
+            secrets_sent.add(data["callback"]["token"])
+    printed = explain(results)
+    assert any(r.outcome is Outcome.FAIL for r in results)
+    assert not [secret for secret in secrets_sent if secret in printed]
 
 
 def test_every_check_has_a_violation_that_fails_it() -> None:
@@ -348,15 +452,15 @@ def test_a_producer_is_sent_the_loot_and_a_callback_game_its_callback() -> None:
         assert loot["private_key"].endswith("-----END OPENSSH PRIVATE KEY-----\n")
         assert loot["public_key"] == public_of(loot["private_key"])
         callback = data["callback"]
-        assert callback["url"].startswith("http://127.0.0.1:")
-        assert callback["url"].endswith("/api/v1/callback/solved")
+        assert re.fullmatch(r"http://127\.0\.0\.1:\d+/api/v1/callback/solved", callback["url"])
         claims = json.loads(base64.urlsafe_b64decode(callback["token"].split(".")[1] + "=="))
         assert set(claims) == {"event_id", "team_id", "challenge_id", "minigame_id", "jti", "exp"}
         assert claims["team_id"] == team_id
         assert claims["minigame_id"] == "slide-puzzle"
         callback_tokens.add(callback["token"])
         callback_urls.add(callback["url"])
-    assert len(callback_tokens) == len(callback_urls) == len(bodies)
+    assert len(callback_tokens) == len(bodies)
+    assert len(callback_urls) == 1  # the contract's one route, whoever the team is
 
 
 def test_only_the_selected_produces_slots_are_wired() -> None:

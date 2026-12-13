@@ -59,7 +59,7 @@ def test_a_conforming_minigame_exits_zero_and_lists_every_check(
     out = capsys.readouterr().out
     assert code == 0, out
     assert "PASS    health" in out
-    assert "18 passed, 0 failed, 0 blocked" in out
+    assert "19 passed, 0 failed, 0 blocked" in out
 
 
 def test_a_violation_exits_one_and_names_the_check(
@@ -80,7 +80,7 @@ def test_the_solve_command_drives_a_callback_game(
         code = main(arguments(tmp_path, game.url, PUZZLE_PATH, "--solve-command", SOLVE))
     out = capsys.readouterr().out
     assert code == 0, out
-    assert "22 passed, 0 failed, 0 blocked" in out
+    assert "23 passed, 0 failed, 0 blocked" in out
 
 
 @pytest.mark.parametrize(

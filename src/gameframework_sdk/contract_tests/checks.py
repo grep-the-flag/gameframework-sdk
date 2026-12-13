@@ -3,14 +3,16 @@
 Each check makes its own teams. Setting one up is tolerant (any 2xx, then poll until `ready`), so
 that a rule a minigame breaks reddens the check that names it; where a check compares two answers,
 it compares them with each other rather than with what another rule would require. A check that
-cannot be set up or judged is BLOCKED, never PASS.
+cannot be set up or judged is BLOCKED, never PASS. A breach seen outside the calls of the check
+that names it (a status poll refused during a set-up, a summary that stops answering) is added to
+that check at the end of the run.
 """
 
 import json
-import re
 import secrets
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -20,6 +22,7 @@ from typing import Any, cast
 from gameframework_sdk.contract_tests.client import Client, Response
 from gameframework_sdk.contract_tests.framework import (
     CallbackListener,
+    Delivery,
     FrameworkMock,
     Player,
     Team,
@@ -27,8 +30,7 @@ from gameframework_sdk.contract_tests.framework import (
 )
 
 _STATES = ("provisioning", "ready", "error")
-# Identifiers, timestamps and counters an error body may carry without saying why.
-_VOLATILE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8,}|\d+")
+_NO_TEAM = "no team could be provisioned; see the provision checks"
 
 Solve = Callable[[Team, Player], None]
 
@@ -87,6 +89,26 @@ def _accepted(response: Response) -> bool:
     return response.status is not None and 200 <= response.status < 300
 
 
+def _refuses(response: Response) -> bool:
+    """An answer to a status poll the framework would not simply ask again (§4.6)."""
+    return response.status != 404 and not _accepted(response)
+
+
+def _named(state: str | None) -> str:
+    """A state as a message may show it: never a value the game made up, which may be a secret."""
+    if state is None:
+        return "no state"
+    return f"state {state!r}" if state in (*_STATES, "ok", "removed") else "an unknown state"
+
+
+def _is_uuid(value: str | None) -> bool:
+    try:
+        uuid.UUID(value or "")
+    except ValueError:
+        return False
+    return True
+
+
 def _entries(response: Response) -> list[tuple[str | None, str | None]]:
     """`(team_id, state)` of each entry of an instance summary (§4.4)."""
     teams = response.object().get("teams")
@@ -123,6 +145,12 @@ class Instance:
         self.client = client
         self.mock = mock
         self.settings = settings
+        self.stuck = ""  # why no team gets ready on this instance, once that is known
+        self.breaches: dict[str, str] = {}  # check name: what was seen outside its own calls
+        self.held: Counter[str] = Counter()  # accepted provision calls of each team not torn down
+
+    def breach(self, check: str, message: str) -> None:
+        self.breaches.setdefault(check, message)
 
     def _call(
         self, method: str, path: str, body: bytes | None, extra: dict[str, str] | None = None
@@ -134,7 +162,10 @@ class Instance:
         return self._call("POST", "/internal/provision", body, extra)
 
     def provision(self, team: Team, extra: dict[str, str] | None = None) -> Response:
-        return self.provision_body(team.body, extra)
+        response = self.provision_body(team.body, extra)
+        if _accepted(response):
+            self.held[team.team_id] += 1
+        return response
 
     def status(self, team_id: str | None, extra: dict[str, str] | None = None) -> Response:
         query = "" if team_id is None else f"?team_id={team_id}"
@@ -144,13 +175,23 @@ class Instance:
         return self._call("POST", "/internal/teardown", body, extra)
 
     def teardown(self, team_id: str, extra: dict[str, str] | None = None) -> Response:
-        return self.teardown_body(_teardown_of(team_id), extra)
+        response = self.teardown_body(_teardown_of(team_id), extra)
+        if _accepted(response):
+            del self.held[team_id]
+        return response
 
     def observed(self, team_id: str) -> tuple[int | None, str | None]:
-        return _answer(self.status(team_id))
+        """What status says of a team. The body of a 404 is the game's own affair (§4.6)."""
+        status, state = _answer(self.status(team_id))
+        return status, None if status == 404 else state
 
     def listed(self, team_id: str) -> int:
-        return sum(entry == team_id for entry, _ in _entries(self.status(None)))
+        response = self.status(None)
+        if response.status != 200 or not isinstance(response.object().get("teams"), list):
+            problem = f"the instance summary answered {response} without a list of teams"
+            self.breach("status.summary", problem)
+            raise CheckBlocked(problem)
+        return sum(entry == team_id for entry, _ in _entries(response))
 
     def await_ready(self, team_id: str) -> None:
         """From the 202 on, every poll answers 200 with `provisioning` or `ready` (§4.4, §4.6)."""
@@ -159,7 +200,7 @@ class Instance:
             response = self.status(team_id)
             state = response.text("state")
             _expect(response.status == 200, f"status answered {response} during provisioning")
-            _expect(state in ("provisioning", "ready"), f"status reported state {state!r}")
+            _expect(state in ("provisioning", "ready"), f"status reported {_named(state)}")
             if state == "ready":
                 return
             _expect(
@@ -168,21 +209,42 @@ class Instance:
             )
             time.sleep(self.settings.poll_interval)
 
-    def becomes_ready(self, team_id: str) -> bool:
-        """The tolerant form, for setting a check up: only `ready` in the end matters."""
+    def becomes_ready(self, team_id: str, answers: list[Response]) -> bool:
+        """The tolerant form, for setting a check up: a 404 or another state is waited out.
+
+        An answer the framework would not ask again ends the wait. `answers` collects them all.
+        """
         deadline = time.monotonic() + self.settings.ready_timeout
-        while self.observed(team_id) != (200, "ready"):
-            if time.monotonic() >= deadline:
+        while True:
+            answers.append(self.status(team_id))
+            if _answer(answers[-1]) == (200, "ready"):
+                return True
+            if _refuses(answers[-1]) or time.monotonic() >= deadline:
                 return False
             time.sleep(self.settings.poll_interval)
-        return True
+
+    def give_up(self, answers: list[Response]) -> None:
+        """A team a check needs did not get ready: BLOCKED, and a refusal is `provision.ready`'s."""
+        if _refuses(answers[-1]):
+            self.breach(
+                "provision.ready",
+                f"status answered {answers[-1]} while a team was being set up",
+            )
+        raise CheckBlocked(_NO_TEAM)
+
+    def set_up(self, team_id: str, answers: list[Response]) -> None:
+        if not self.becomes_ready(team_id, answers):
+            self.give_up(answers)
 
     def ready_team(self) -> tuple[Team, Response]:
         """A provisioned, ready team and the answer its provision call got."""
+        if self.stuck:
+            raise CheckBlocked(self.stuck)
         team = self.mock.new_team()
         response = self.provision(team)
-        if not (_accepted(response) and self.becomes_ready(team.team_id)):
-            raise CheckBlocked("no team could be provisioned; see the provision checks")
+        if not _accepted(response):
+            raise CheckBlocked(_NO_TEAM)
+        self.set_up(team.team_id, [])
         return team, response
 
 
@@ -201,8 +263,15 @@ def _health(instance: Instance) -> None:
         )
 
 
+def _headers(response: Response) -> dict[str, list[str]]:
+    headers: dict[str, list[str]] = {}
+    for name, value in response.headers:
+        headers.setdefault(name, []).append(value)
+    return headers
+
+
 def _refused(instance: Instance, method: str, path: str, body: bytes | None) -> None:
-    """§4.1, §4.6: 401 without the token and with a wrong one, and no hint about why."""
+    """§4.6: 401, an empty body, and the same response whatever was wrong with the credential."""
     token = instance.settings.token
     wrong = ("a wrong token", f"Bearer {secrets.token_hex(len(token))[: len(token)]}")
     variants: list[tuple[str, str | None]] = [
@@ -210,28 +279,27 @@ def _refused(instance: Instance, method: str, path: str, body: bytes | None) -> 
         ("no Authorization header", None),
         ("a truncated token", f"Bearer {token[:-1]}"),
         ("an extended token", f"Bearer {token}0"),
+        ("another scheme", f"Basic {token}"),
         ("the token without the Bearer scheme", token),
         wrong,
     ]
-    shapes: list[tuple[str, str]] = []
+    answers: list[tuple[str, dict[str, list[str]]]] = []
     for label, value in variants:
         headers = {} if value is None else {"Authorization": value}
         response = instance.client.call(method, path, body, headers)
         where = f"{method} {path.partition('?')[0]} with {label}"
         _expect(response.status == 401, f"{where} answered {response}; expected 401")
-        sent = token if value is None else value.removeprefix("Bearer ")
+        _expect(not response.body, f"{where}: the 401 has a body; it must be empty")
+        answers.append((where, _headers(response)))
+    # A header that differs between two identical requests (a request id, a date) says nothing
+    # about the credential.
+    first, again = answers[0][1], answers[-1][1]
+    varying = {name for name in first.keys() | again.keys() if first.get(name) != again.get(name)}
+    reference = {name: value for name, value in first.items() if name not in varying}
+    for where, seen in answers:
         _expect(
-            token[:-1].encode() not in response.body and sent.encode() not in response.body,
-            f"{where}: the answer repeats a token",
-        )
-        shapes.append((where, _VOLATILE.sub("#", response.body.decode(errors="replace"))))
-    reference = shapes[0][1]
-    if shapes[-1][1] != reference:
-        return  # the body differs between two identical requests: nothing to compare
-    for where, shape in shapes:
-        _expect(
-            shape == reference,
-            f"{where}: the 401 body differs from the one for a wrong token, a hint why",
+            {name: value for name, value in seen.items() if name not in varying} == reference,
+            f"{where}: the 401's headers differ from those for a wrong token, a hint why",
         )
 
 
@@ -255,17 +323,28 @@ def _credential_provision(instance: Instance) -> None:
         instance.observed(team.team_id) == control,
         "a refused provision call still created state for its team",
     )
-    # A repeat for a team the instance already holds may take another path through the game.
+    # A repeat for a team the instance already holds may take another path through the game, and
+    # another one again once that team is ready.
     _refused(instance, "POST", "/internal/provision", _accepted_team(instance).body)
+    _refused(instance, "POST", "/internal/provision", instance.ready_team()[0].body)
 
 
 def _credential_status(instance: Instance) -> None:
     for team_id in (_accepted_team(instance).team_id, str(uuid.uuid4())):
         _refused(instance, "GET", f"/internal/status?team_id={team_id}", None)
     _refused(instance, "GET", "/internal/status", None)
+    ready = instance.ready_team()[0].team_id
+    _refused(instance, "GET", f"/internal/status?team_id={ready}", None)
 
 
 def _credential_teardown(instance: Instance) -> None:
+    starting = _accepted_team(instance).team_id
+    held = instance.observed(starting)[0]
+    _refused(instance, "POST", "/internal/teardown", _teardown_of(starting))
+    _expect(
+        not (held == 200 and instance.observed(starting)[0] == 404),
+        "a refused teardown call still removed the team",
+    )
     team, _ = instance.ready_team()
     before = instance.observed(team.team_id)
     _refused(instance, "POST", "/internal/teardown", _teardown_of(team.team_id))
@@ -283,7 +362,7 @@ def _provision_accepted(instance: Instance) -> None:
     response = instance.provision(instance.mock.new_team())
     _expect(
         _answer(response) == (202, "provisioning"),
-        f"provision answered {response} with state {response.text('state')!r}; "
+        f"provision answered {response} with {_named(response.text('state'))}; "
         'expected 202 {"state": "provisioning"}',
     )
 
@@ -296,8 +375,8 @@ def _repeats_like(instance: Instance, team: Team, first: Response) -> None:
     again = instance.provision(team)
     _expect(
         _answer(again) == _answer(first),
-        f"a repeated provision answered {again} with state {again.text('state')!r}, "
-        f"the first {first} with {first.text('state')!r}",
+        f"a repeated provision answered {again} with {_named(again.text('state'))}, "
+        f"the first {first} with {_named(first.text('state'))}",
     )
 
 
@@ -307,8 +386,8 @@ def _provision_idempotent(instance: Instance) -> None:
     _repeats_like(instance, team, first)
     instance.await_ready(team.team_id)
     _expect(
-        instance.listed(team.team_id) <= entries,
-        "a repeated provision added a second summary entry for the team",
+        instance.listed(team.team_id) == entries,
+        "a repeated provision changed the number of the team's summary entries",
     )
     other = instance.mock.new_team()
     first = instance.provision(other)
@@ -317,12 +396,13 @@ def _provision_idempotent(instance: Instance) -> None:
     _repeats_like(instance, other, first)  # while the first may still be running
     # Only the end counts here: what status says on the way is `provision.ready`'s rule.
     _expect(
-        instance.becomes_ready(other.team_id),
+        instance.becomes_ready(other.team_id, []),
         "two provision calls in a row left the team not ready",
     )
+    count = instance.listed(other.team_id)
     _expect(
-        instance.listed(other.team_id) <= max(entries, 1),
-        "two provision calls in a row left two summary entries for the team",
+        count == 1 or count == entries == 0,  # no entry at all is `status.summary`'s rule
+        "two provision calls in a row did not leave exactly one summary entry for the team",
     )
 
 
@@ -330,12 +410,17 @@ def _provision_idempotent(instance: Instance) -> None:
 
 
 def _status_team(instance: Instance) -> None:
-    team, _ = instance.ready_team()
-    response = instance.status(team.team_id)
-    _expect(response.status == 200, f"status answered {response}")
-    _expect(response.text("team_id") == team.team_id, "status does not echo the team_id")
-    _expect(response.text("state") in _STATES, f"unknown state {response.text('state')!r}")
-    _expect(isinstance(response.object().get("detail", {}), dict), "detail is not an object")
+    team = _accepted_team(instance)
+    answers: list[Response] = []
+    ready = instance.becomes_ready(team.team_id, answers)
+    # Every answer on the way counts, not only the last one.
+    for response in (answer for answer in answers if answer.status == 200):
+        state = response.text("state")
+        _expect(response.text("team_id") == team.team_id, "status does not echo the team_id")
+        _expect(state in _STATES, f"status reported {_named(state)}")
+        _expect(isinstance(response.object().get("detail", {}), dict), "detail is not an object")
+    if not ready:
+        instance.give_up(answers)
 
 
 def _status_unknown_team(instance: Instance) -> None:
@@ -344,7 +429,14 @@ def _status_unknown_team(instance: Instance) -> None:
 
 
 def _status_summary(instance: Instance) -> None:
-    teams = [instance.ready_team()[0], instance.ready_team()[0]]
+    instance.ready_team()
+    instance.ready_team()
+    # Every team provisioned once and still held; what a repeat does is `provision.idempotent`'s.
+    held = {
+        team_id: instance.observed(team_id)
+        for team_id, calls in instance.held.items()
+        if calls == 1
+    }
     response = instance.status(None)
     listed = response.object().get("teams")
     _expect(
@@ -353,13 +445,15 @@ def _status_summary(instance: Instance) -> None:
     )
     entries = _entries(response)
     _expect(
-        all(team_id is not None and state in _STATES for team_id, state in entries),
+        all(_is_uuid(team_id) and state in _STATES for team_id, state in entries),
         "a summary entry is not a team_id with a known state",
     )
-    for team in teams:
-        states = [state for team_id, state in entries if team_id == team.team_id]
+    for team_id, (status, state) in held.items():
+        if status != 200:
+            continue
+        states = [listed_state for entry, listed_state in entries if entry == team_id]
         _expect(
-            states == [instance.observed(team.team_id)[1]],
+            len(states) == 1 and state in ("provisioning", states[0]),
             "a provisioned team is not listed exactly once with its own state",
         )
     for team_id, _ in entries:
@@ -370,11 +464,14 @@ def _status_summary(instance: Instance) -> None:
 
 
 def _status_no_secrets(instance: Instance) -> None:
-    team, _ = instance.ready_team()
-    hidden = [instance.settings.token, *team.secrets]
-    if team.callback_token:
-        hidden.append(team.callback_token)
-    for response in (instance.status(team.team_id), instance.status(None)):
+    answers: list[Response] = []
+    for _ in range(2):
+        team = _accepted_team(instance)
+        answers.append(instance.status(None))
+        instance.set_up(team.team_id, answers)
+        answers += [instance.status(team.team_id), instance.status(None)]
+    hidden = [instance.settings.token, *instance.mock.issued]
+    for response in answers:
         text = " ".join([response.body.decode(errors="replace"), *_strings(response.json())])
         _expect(
             not any(secret in text for secret in hidden),
@@ -431,22 +528,34 @@ def _teardown_idempotent(instance: Instance) -> None:
         )
 
     settled = state()
+    stranger = str(uuid.uuid4())
     for label, team_id in (
         ("a second teardown of a team", team.team_id),
-        ("a teardown of a never-provisioned team", str(uuid.uuid4())),
+        ("a teardown of a never-provisioned team", stranger),
     ):
         again = instance.teardown(team_id)
         _expect(_answer(again) == _answer(first), f"{label} answered {again}, the first {first}")
         _expect(state() == settled, f"{label} changed the state of a team")
+    control = str(uuid.uuid4())
+    _expect(
+        (instance.observed(stranger), instance.listed(stranger))
+        == (instance.observed(control), instance.listed(control)),
+        "a teardown of a never-provisioned team created state for it",
+    )
 
 
 def _reprovision_after_teardown(instance: Instance) -> None:
-    team, _ = instance.ready_team()
+    team, first = instance.ready_team()
     if not _accepted(instance.teardown(team.team_id)):
         raise CheckBlocked("teardown did not succeed; see teardown.removes")
+    instance.status(team.team_id)  # its 404 is what makes the framework provision again (§4.3)
     response = instance.provision(team)
-    _expect(_accepted(response), f"a torn-down team cannot be provisioned again: {response}")
-    _expect(instance.becomes_ready(team.team_id), "a torn-down team did not become ready again")
+    _expect(
+        _answer(response) == _answer(first),
+        f"provisioning a torn-down team again answered {response} with "
+        f"{_named(response.text('state'))}, the first time {first}",
+    )
+    _expect(instance.becomes_ready(team.team_id, []), "a torn-down team did not get ready again")
 
 
 # --- errors (§4.6) -----------------------------------------------------------------------
@@ -466,9 +575,9 @@ def _bad_provisions(mock: FrameworkMock) -> Iterator[tuple[str, bytes]]:
         ("players", 0, "user_id"),
         ("players", 0, "handle"),
     ]
-    slots = list(fresh()["rewards"])
-    if slots:
-        paths += [("rewards", slots[0], key) for key in ("type", "direction", "value")]
+    slots: dict[str, dict[str, Any]] = fresh()["rewards"]
+    for name in slots:
+        paths += [("rewards", name, key) for key in ("type", "direction", "value")]
     if mock.calls_back:
         paths += [("callback",), ("callback", "url"), ("callback", "token")]
     for path in paths:
@@ -479,15 +588,31 @@ def _bad_provisions(mock: FrameworkMock) -> Iterator[tuple[str, bytes]]:
         del node[path[-1]]
         yield f"a body without {'.'.join(str(p) for p in path)}", json.dumps(body).encode()
 
-    body = fresh()
-    body["team_id"] = "not-a-uuid"
-    yield "a team_id that is not a UUID", json.dumps(body).encode()
-    body = fresh()
-    entry = body["rewards"].setdefault(
-        slots[0] if slots else "extra_slot", {"direction": "produces", "value": "x"}
-    )
-    entry["type"] = "api_key"
-    yield "an unknown reward type", json.dumps(body).encode()
+    def changed(label: str, path: tuple[str | int, ...], value: object) -> tuple[str, bytes]:
+        body = fresh()
+        node: Any = body
+        for part in path[:-1]:
+            node = node[part]
+        node[path[-1]] = value
+        return label, json.dumps(body).encode()
+
+    yield changed("a team_id that is not a UUID", ("team_id",), "not-a-uuid")
+    yield changed("a user_id that is not a UUID", ("players", 0, "user_id"), "not-a-uuid")
+    unknown = {"type": "api_key", "direction": "produces", "value": "x"}
+    yield changed("an unknown reward type", ("rewards", next(iter(slots), "extra_slot")), unknown)
+    for name, entry in slots.items():
+        value: Any = entry["value"]
+        yield changed(f"{name} with an unknown direction", ("rewards", name, "direction"), "both")
+        if entry["type"] == "token":
+            yield changed(f"{name} with a value that is no string", ("rewards", name, "value"), {})
+        else:
+            for key in value:
+                rest = {k: v for k, v in value.items() if k != key}
+                yield changed(f"{name} without value.{key}", ("rewards", name, "value"), rest)
+        if entry["direction"] == "consumes":  # every `consumes` slot is always present (§6)
+            body = fresh()
+            del body["rewards"][name]
+            yield f"a body without the consumed reward {name}", json.dumps(body).encode()
 
 
 def _errors_provision_payload(instance: Instance) -> None:
@@ -507,6 +632,11 @@ def _errors_teardown_payload(instance: Instance) -> None:
         _expect(response.status == 400, f"{label} answered {response}; expected 400")
 
 
+def _errors_status_team_id(instance: Instance) -> None:
+    response = instance.status("not-a-uuid")
+    _expect(response.status == 400, f"a team_id that is not a UUID answered {response}")
+
+
 # --- identity headers on lifecycle paths (§4.1) --------------------------------------------
 
 
@@ -518,7 +648,7 @@ def _headers_identity_ignored(instance: Instance) -> None:
     response = instance.provision(team, {"X-Team-Id": stranger})
     _expect(
         _accepted(response)
-        and instance.becomes_ready(team.team_id)
+        and instance.becomes_ready(team.team_id, [])
         and instance.observed(stranger) == instance.observed(str(uuid.uuid4())),
         "provision took the team from X-Team-Id instead of the body",
     )
@@ -564,11 +694,11 @@ _CALLBACK_CHECKS = (
 
 def _callback(
     instance: Instance, listener: CallbackListener, solve: Solve
-) -> tuple[list[Result], Callable[[], bool] | None]:
+) -> Callable[[], list[Result]]:
     """One scenario, four judgements: team A wins twice over, then team B wins.
 
-    Also returns a probe for the end of the run: whether a callback has arrived since for a team
-    that nobody solved.
+    Drives the solves now and returns the judgement to make when the run is over: a report sent
+    again during a later check is still a repeat.
     """
     settings = instance.settings
     results = {
@@ -589,13 +719,27 @@ def _callback(
     second, _ = instance.ready_team()
     time.sleep(settings.quiet_window)
     early = len(listener.received())
-    judge("callback.not_before_solve", "a callback arrived before any solve" if early else "")
+
+    def not_before_solve(later: Sequence[Delivery]) -> None:
+        unsolved = any(not (d.concerns(first) or d.concerns(second)) for d in later)
+        judge(
+            "callback.not_before_solve",
+            "a callback arrived before any solve"
+            if early
+            else "a callback arrived for a team nobody had solved"
+            if unsolved
+            else "",
+        )
+
+    def undelivered(failure: str) -> Callable[[], list[Result]]:
+        judge("callback.delivery", failure)
+        not_before_solve([])
+        return lambda: list(results.values())
 
     try:
         solve(first, first.players[0])
     except SolveFailed as error:
-        judge("callback.delivery", str(error))
-        return list(results.values()), None
+        return undelivered(str(error))
     listener.wait_for(
         lambda received: any(d.reports(first) for d in received[early:]),
         settings.callback_timeout,
@@ -604,8 +748,7 @@ def _callback(
     received = listener.received()[early:]
     if not any(d.reports(first) for d in received):
         silent = f"no callback within {settings.callback_timeout:g} s of the first win"
-        judge("callback.delivery", stray(len(received)) if received else silent)
-        return list(results.values()), None
+        return undelivered(stray(len(received)) if received else silent)
 
     second_player_failure = ""
     try:
@@ -625,38 +768,37 @@ def _callback(
             lambda later: any(d.concerns(second) for d in later[mark:]), settings.callback_timeout
         )
         time.sleep(settings.quiet_window)
+    end = len(listener.received())
 
-    ledger = listener.received()
-    end = len(ledger)
-    while_first, while_second = ledger[early:mark], ledger[mark:]
-    of_first = sum(d.reports(first) for d in while_first)
-    of_second = sum(d.reports(second) for d in while_second)
-    # A's report sent again while B wins repeats A's solve when B's own report came too; when it
-    # did not, A's credentials were used in place of B's, which is `callback.second_team`'s.
-    repeats = of_first + (sum(d.reports(first) for d in while_second) if of_second else 0)
+    def verdict() -> list[Result]:
+        ledger = listener.received()
+        while_first, while_second, late = ledger[early:mark], ledger[mark:end], ledger[end:]
+        of_second = sum(d.reports(second) for d in ledger[mark:])
+        of_first = sum(d.reports(first) for d in (*while_first, *late))
+        # A's report sent again while B wins repeats A's solve when B's own report came too; when
+        # it did not, A's credentials were used in place of B's, which is `callback.second_team`'s.
+        if of_second:
+            of_first += sum(d.reports(first) for d in while_second)
 
-    strays = sum(not d.reports(first) for d in while_first) + sum(
-        not (d.reports(first) or d.concerns(second)) for d in while_second
-    )
-    judge("callback.delivery", stray(strays) if strays else "")
-    judge(
-        "callback.once",
-        second_player_failure
-        or (f"the first team's solve was reported {repeats} times" if repeats > 1 else ""),
-    )
-    # No more often than the first team's, so that a game repeating itself fails only `once`.
-    good = 0 < of_second <= of_first and all(
-        d.reports(second) for d in while_second if d.concerns(second)
-    )
-    judge(
-        "callback.second_team",
-        second_team_failure or ("" if good else "the second team's solve was not reported"),
-    )
+        strays = sum(not d.reports(first) for d in while_first)
+        strays += sum(not (d.reports(first) or d.concerns(second)) for d in while_second)
+        strays += sum(d.concerns(first) and not d.reports(first) for d in late)
+        judge("callback.delivery", stray(strays) if strays else "")
+        repeats = max(of_first, of_second)
+        judge(
+            "callback.once",
+            second_player_failure
+            or (f"one team's solve was reported {repeats} times" if repeats > 1 else ""),
+        )
+        good = of_second and all(d.reports(second) for d in ledger[mark:] if d.concerns(second))
+        judge(
+            "callback.second_team",
+            second_team_failure or ("" if good else "the second team's solve was not reported"),
+        )
+        not_before_solve(late)
+        return list(results.values())
 
-    def unsolicited() -> bool:
-        return any(not (d.concerns(first) or d.concerns(second)) for d in listener.received()[end:])
-
-    return list(results.values()), unsolicited
+    return verdict
 
 
 # --- the run -----------------------------------------------------------------------------
@@ -678,6 +820,7 @@ _CHECKS: tuple[tuple[str, Callable[[Instance], None]], ...] = (
     ("reprovision.after_teardown", _reprovision_after_teardown),
     ("errors.provision_payload", _errors_provision_payload),
     ("errors.teardown_payload", _errors_teardown_payload),
+    ("errors.status_team_id", _errors_status_team_id),
     ("headers.identity_ignored", _headers_identity_ignored),
 )
 # What cannot be judged on an instance where no team ever becomes ready. The run decides that
@@ -769,14 +912,11 @@ def run_checks(
             others = [name for name, _ in _CHECKS] + list(_CALLBACK_CHECKS if calls_back else ())
             return [Result("health", Outcome.FAIL, unreachable), *_blocked(others, unreachable)]
         results = [_judge("health", _health, instance)]
-        stuck = _no_ready_team(instance)
-        unsolicited: Callable[[], bool] | None = None
+        instance.stuck = stuck = _no_ready_team(instance)
+        verdict: Callable[[], list[Result]] | None = None
         if listener and solve:
             try:
-                if stuck:
-                    raise CheckBlocked(stuck)
-                judged, unsolicited = _callback(instance, listener, solve)
-                results += judged
+                verdict = _callback(instance, listener, solve)
             except CheckBlocked as blocked:
                 results += _blocked(_CALLBACK_CHECKS, str(blocked))
         for name, check in _CHECKS:
@@ -784,12 +924,12 @@ def run_checks(
                 results += _blocked((name,), stuck)
             else:
                 results.append(_judge(name, check, instance))
-        if unsolicited and unsolicited():
-            # Teams of the later checks were never solved: a report for one is as wrong as an
-            # early one.
-            late = "a callback arrived for a team nobody had solved"
-            results = [
-                Result(r.name, Outcome.FAIL, late) if r.name == "callback.not_before_solve" else r
-                for r in results
-            ]
+        if verdict:
+            results[1:1] = verdict()  # listed after health, judged once nothing else can arrive
+        results = [
+            Result(r.name, Outcome.FAIL, instance.breaches[r.name])
+            if r.name in instance.breaches and r.outcome is not Outcome.FAIL
+            else r
+            for r in results
+        ]
     return results

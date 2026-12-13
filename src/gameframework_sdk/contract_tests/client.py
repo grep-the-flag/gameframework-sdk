@@ -6,7 +6,7 @@ with exponential backoff. Any 2xx, 3xx or 4xx is an answer and ends the call at 
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.client import HTTPConnection, HTTPException
 from typing import cast
 from urllib.parse import urlsplit
@@ -21,6 +21,7 @@ class Response:
     body: bytes = b""
     failure: str = ""
     attempts: int = 1
+    headers: tuple[tuple[str, str], ...] = ()  # names in lower case
 
     @property
     def transient(self) -> bool:
@@ -68,7 +69,8 @@ class Client:
                 headers = {"Content-Type": "application/json", **headers}
             connection.request(method, path, body=body, headers=headers)
             answer = connection.getresponse()
-            return Response(answer.status, answer.read(_BODY_LIMIT))
+            received = tuple(sorted((name.lower(), value) for name, value in answer.getheaders()))
+            return Response(answer.status, answer.read(_BODY_LIMIT), headers=received)
         except (OSError, HTTPException) as error:
             return Response(None, failure=type(error).__name__)
         finally:
@@ -79,7 +81,6 @@ class Client:
         for attempt in range(1, ATTEMPTS):
             response = self.send(method, path, body, headers)
             if not response.transient:
-                return Response(response.status, response.body, attempts=attempt)
+                return replace(response, attempts=attempt)
             time.sleep(self.retry_delay * 2 ** (attempt - 1))
-        last = self.send(method, path, body, headers)
-        return Response(last.status, last.body, last.failure, attempts=ATTEMPTS)
+        return replace(self.send(method, path, body, headers), attempts=ATTEMPTS)
