@@ -2,12 +2,14 @@
 
 With no violation named it follows sdk-contract-v1.md §4 and §5. Each violation is one named switch
 that breaks one rule. Some switches are behaviour the contract allows instead: `flaky_*`,
-`request_id_401`, `bearer_challenge_401`, `distinct_404_bodies`, `callback_chunked` and
+`request_id_401`, `bearer_challenge_401`, `worker_header_401`, `distinct_404_bodies`,
+`callback_chunked`, `callback_escaped_token`, `callback_expects_continue` and
 `validates_callback_route`.
 """
 
 import hmac
 import json
+import socket
 import threading
 import time
 import urllib.error
@@ -64,6 +66,7 @@ class FixtureMinigame:
         self.once: set[str] = set()
         self.gone: set[str] = set()
         self.failures_left = 4
+        self.refusals = 0
         self.faulted: set[tuple[str, str, bytes]] = set()
         self.requests: list[tuple[str, str, bytes, str | None]] = []
         self.arrivals: list[float] = []
@@ -91,10 +94,11 @@ class FixtureMinigame:
                     return
                 data = b"" if payload is None else json.dumps(payload).encode()
                 try:
-                    self.send_response(status)
+                    more = dict(extra[0]) if extra else {}
+                    self.send_response(status, more.pop(":reason", None))
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))
-                    for name, value in (extra[0] if extra else {}).items():
+                    for name, value in more.items():
                         self.send_header(name, value)
                     self.end_headers()
                     self.wfile.write(data)
@@ -144,7 +148,11 @@ class FixtureMinigame:
             return 404, None
         authorization = headers.get("Authorization")
         call = (method, target, body)
-        if not (self.authorized(endpoint, authorization) or self.open_path(endpoint, query, body)):
+        if not (
+            self.authorized(endpoint, authorization)
+            or self.identified(endpoint, headers)
+            or self.open_path(endpoint, query, body)
+        ):
             if f"{endpoint}_acts_before_auth" in self.broken:
                 self.dispatch(endpoint, call, query, headers)
             return (401, *self.refusal(endpoint, authorization))
@@ -177,6 +185,11 @@ class FixtureMinigame:
             value.encode(), f"Bearer {self.token}".encode()
         )
 
+    def identified(self, endpoint: str, headers: dict[str, str]) -> bool:
+        """Middleware that takes a player identity for a management credential."""
+        named = "X-Team-Id" in headers or "X-User-Id" in headers
+        return named and f"{endpoint}_identity_auth" in self.broken
+
     def open_path(self, endpoint: str, query: dict[str, str], body: bytes) -> bool:
         """A handler that only authenticates on some of its paths."""
         asked = query.get("team_id") or (_object(body) or {}).get("team_id")
@@ -204,6 +217,15 @@ class FixtureMinigame:
             headers["X-Request-ID"] = str(uuid.uuid4())
         if "bearer_challenge_401" in self.broken:
             headers["WWW-Authenticate"] = "Bearer"
+        if "worker_header_401" in self.broken:
+            with self.lock:
+                self.refusals += 1
+                headers["X-Worker"] = str(self.refusals % 2)
+        if f"{endpoint}_401_hint_with_request_id" in self.broken:
+            hint = "" if value is None else ' error="invalid_token",'
+            headers["WWW-Authenticate"] = f'Bearer{hint} request="{uuid.uuid4()}"'
+        if f"{endpoint}_401_hint_reason" in self.broken:
+            headers[":reason"] = "Missing Credential" if value is None else "Invalid Credential"
         if f"{endpoint}_401_hint_header" in self.broken:
             hint = "Bearer" if value is None else 'Bearer error="invalid_token"'
             headers["WWW-Authenticate"] = hint
@@ -259,10 +281,10 @@ class FixtureMinigame:
         if "accepts_missing_consumer_slot" not in self.broken:
             if any(name not in rewards for name in consumed):
                 return False
-        entries = list(rewards.values())
+        entries = list(rewards.items())
         if "accepts_bad_second_slot" in self.broken:
             entries = entries[:1]
-        if not all(self.valid_reward(entry) for entry in entries):
+        if not all(self.valid_reward(name, entry) for name, entry in entries):
             return False
         if not self.callback_game:
             return True
@@ -273,7 +295,15 @@ class FixtureMinigame:
             return urlsplit(callback["url"]).path == "/api/v1/callback/solved"
         return True
 
-    def valid_reward(self, entry: Any) -> bool:
+    def slot(self, name: str) -> tuple[str, str] | None:
+        """Type and direction the manifest declares for a slot."""
+        for direction, slots in self.manifest.get("rewards", {}).items():
+            for declared in slots:
+                if declared["name"] == name:
+                    return declared["type"], direction
+        return None
+
+    def valid_reward(self, name: str, entry: Any) -> bool:
         if not isinstance(entry, dict) or not {"type", "direction", "value"} <= entry.keys():
             return False
         kind, direction, value = entry["type"], entry["direction"], entry["value"]
@@ -281,6 +311,11 @@ class FixtureMinigame:
             return False
         if direction not in ("produces", "consumes"):
             if "accepts_any_direction" not in self.broken:
+                return False
+        elif (declared := self.slot(name)) is not None:
+            if kind != declared[0] and "accepts_wrong_type" not in self.broken:
+                return False
+            if direction != declared[1] and "accepts_wrong_direction" not in self.broken:
                 return False
         if kind == "token":
             return isinstance(value, str) or "accepts_bad_token_value" in self.broken
@@ -293,7 +328,9 @@ class FixtureMinigame:
             wanted.add("private_key")
         if direction == "consumes" and "accepts_empty_consumer_value" in self.broken:
             wanted = set()
-        return wanted <= value.keys()
+        if "accepts_null_public_key" in self.broken:
+            return wanted <= value.keys()
+        return all(isinstance(value.get(key), str) for key in wanted)
 
     def leak(self, data: dict[str, Any]) -> str | None:
         """A secret a confused handler puts where the state belongs."""
@@ -341,12 +378,24 @@ class FixtureMinigame:
             record = self.teams.get(team_id)
             restored = record is None and team_id in self.removed
             if record is None or record.get("half"):
+                if "drops_repeated_teams" in self.broken:
+                    for other in [t for t, r in self.teams.items() if r.get("repeated")]:
+                        del self.teams[other]
+                if restored and "forgets_all_teams_on_restore" in self.broken:
+                    self.teams.clear()
                 self.teams[team_id] = {
                     "data": data,
                     "ready_at": time.monotonic() + self.ready_after,
                     "copies": 1,
+                    "restored": restored,
                 }
+                if "evicts_older_teams" in self.broken:
+                    for other in list(self.teams)[:-4]:
+                        del self.teams[other]
             else:
+                record["repeated"] = True
+                if "overlapping_repeat_404" in self.broken and self.state_of(record) != "ready":
+                    record["vanish_once"] = True
                 if "repeat_conflict" in self.broken:
                     return 409, None
                 if "repeat_duplicates" in self.broken:
@@ -404,6 +453,10 @@ class FixtureMinigame:
         if "summary_stale_state" in self.broken:
             entries = [{**entry, "state": "provisioning"} for entry in entries]
         state = "ready" if "summary_state_wrong" in self.broken else "ok"
+        if "summary_state_error_after_teardown" in self.broken and self.removed:
+            state = "error"
+        if "summary_empties_after_teardown" in self.broken and self.removed:
+            entries = []
         return {"state": state, "teams": entries}
 
     def status(
@@ -431,6 +484,10 @@ class FixtureMinigame:
         if record is None:
             if "unknown_team_200" in self.broken:
                 return 200, {"team_id": team_id, "state": "error"}
+            if "absent_409_after_teardown" in self.broken and self.removed:
+                return 409, None
+            if "absent_503_after_teardown" in self.broken and self.removed:
+                return 503, None
             if "tombstone_after_404" in self.broken and team_id in self.removed:
                 self.gone.add(team_id)
             if "distinct_404_bodies" in self.broken:
@@ -443,6 +500,8 @@ class FixtureMinigame:
             return 503, None
         if record.pop("refuse_once", False):
             return 409, None
+        if record.pop("vanish_once", False):
+            return 404, None
         state = self.state_of(record)
         if "status_404_until_ready" in self.broken and state != "ready":
             return 404, None
@@ -461,6 +520,10 @@ class FixtureMinigame:
                 answer["detail"] = "working on it"
             if "status_leaks_reward_while_provisioning" in self.broken:
                 answer["detail"] = loot
+        if "status_leaks_reward_on_repeat" in self.broken and record.get("repeated"):
+            answer["detail"] = loot
+        if "status_detail_string_after_restore" in self.broken and record.get("restored"):
+            answer["detail"] = "restored"
         if "status_leaks_other_team" in self.broken:
             other = next(iter(self.teams.values()))
             if other is not record:
@@ -515,6 +578,11 @@ class FixtureMinigame:
         if "callback_chunked" in self.broken:
             self.post_chunked(url, data.encode())
             return
+        if "callback_expects_continue" in self.broken:
+            self.post_after_continue(url, data.encode())
+            return
+        if "callback_escaped_token" in self.broken:
+            data = data.replace(".", "\\u002e")  # the same JSON string, spelled differently
         request = urllib.request.Request(url, data=data.encode(), method="POST")
         try:
             urllib.request.urlopen(request, timeout=2).close()
@@ -532,6 +600,22 @@ class FixtureMinigame:
             pass
         finally:
             connection.close()
+
+    def post_after_continue(self, url: str, data: bytes) -> None:
+        """A client that sends its body only once the server has asked for it."""
+        parts = urlsplit(url)
+        head = (
+            f"POST {parts.path} HTTP/1.1\r\nHost: {parts.netloc}\r\n"
+            f"Content-Length: {len(data)}\r\nExpect: 100-continue\r\n\r\n"
+        )
+        try:
+            with socket.create_connection((parts.hostname, parts.port or 80), timeout=1) as client:
+                client.sendall(head.encode())
+                if b" 100 " in client.recv(1024):
+                    client.sendall(data)
+                    client.recv(1024)
+        except OSError:
+            pass
 
     def solve(self, headers: dict[str, str]) -> tuple[int, Any]:
         team_id = headers.get("X-Team-Id", "")

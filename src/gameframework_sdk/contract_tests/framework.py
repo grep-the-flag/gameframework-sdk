@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BufferedIOBase
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import serialization
@@ -89,7 +89,7 @@ def _keypair() -> tuple[str, str]:
     return private, public.decode()
 
 
-def _reward(kind: str, direction: str) -> tuple[dict[str, Any], list[str]]:
+def reward(kind: str, direction: str) -> tuple[dict[str, Any], list[str]]:
     """One `rewards` entry in its §4.3 projection, and the secret strings inside it."""
     value: object
     hidden: list[str]
@@ -155,7 +155,7 @@ class FrameworkMock:
             for slot in slots.get(direction, []):
                 if direction == "produces" and slot["name"] not in self.produces:
                     continue
-                rewards[slot["name"]], secret_parts = _reward(slot["type"], direction)
+                rewards[slot["name"]], secret_parts = reward(slot["type"], direction)
                 hidden += secret_parts
 
         payload: dict[str, Any] = {"team_id": team_id, "team_handle": team_handle}
@@ -201,8 +201,13 @@ class Delivery:
         )
 
     def concerns(self, team: Team) -> bool:
-        """Whether this request used the team's token."""
-        return team.callback_token.encode() in self.body
+        """Whether this request used the team's token, however its JSON spells it."""
+        try:
+            sent = json.loads(self.body)
+        except ValueError:
+            sent = None
+        named = isinstance(sent, dict) and cast("dict[str, object]", sent).get("token")
+        return named == team.callback_token or team.callback_token.encode() in self.body
 
 
 def _body(headers: Message, stream: BufferedIOBase) -> bytes:
@@ -231,6 +236,7 @@ class CallbackListener:
 
         class Handler(BaseHTTPRequestHandler):
             timeout = 10
+            protocol_version = "HTTP/1.1"  # so that `Expect: 100-continue` gets its answer
 
             def log_message(self, format: str, *args: Any) -> None:
                 pass
@@ -244,6 +250,7 @@ class CallbackListener:
                 listener.record(Delivery(self.command, self.path, body, host))
                 self.send_response(200)
                 self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self.end_headers()
 
             do_GET = do_POST = do_PUT = do_PATCH = _record

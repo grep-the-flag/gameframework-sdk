@@ -156,7 +156,10 @@ def test_the_slide_puzzle_fixture_is_a_valid_manifest() -> None:
         (CRON | {"provision_identity": "names"}, (), None),
         (CRON, ("request_id_401",), None),
         (CRON, ("bearer_challenge_401",), None),
+        (CRON, ("worker_header_401",), None),
         (CRON, ("distinct_404_bodies",), None),
+        (PUZZLE, ("callback_escaped_token",), None),
+        (PUZZLE, ("callback_expects_continue",), None),
         (PUZZLE, ("callback_chunked",), None),
         (PUZZLE, ("validates_callback_route",), None),
         (CRON, ("flaky_503",), None),
@@ -172,7 +175,10 @@ def test_the_slide_puzzle_fixture_is_a_valid_manifest() -> None:
         "provision-identity-names",
         "401-with-a-request-id-header",
         "401-with-a-constant-challenge",
+        "401-with-a-worker-header",
         "404-bodies-that-differ",
+        "callback-token-escaped-in-json",
+        "callback-expecting-100-continue",
         "chunked-callback",
         "callback-route-validated",
         "transient-503",
@@ -228,6 +234,41 @@ VIOLATIONS: list[tuple[str, set[str], set[str]]] = [
     ("restore_200_ready", {"reprovision.after_teardown"}, set()),
     ("restore_204", {"reprovision.after_teardown"}, set()),
     ("restore_bad_state", {"reprovision.after_teardown"}, set()),
+    ("provision_identity_auth", {"credential.provision"}, set()),
+    ("status_identity_auth", {"credential.status"}, set()),
+    ("teardown_identity_auth", {"credential.teardown"}, set()),
+    ("status_401_hint_with_request_id", {"credential.status"}, set()),
+    ("status_401_hint_reason", {"credential.status"}, set()),
+    (
+        "absent_409_after_teardown",
+        {"status.unknown_team"},
+        {
+            "teardown.removes",
+            "teardown.idempotent",
+            "reprovision.after_teardown",
+            "headers.identity_ignored",
+        },
+    ),
+    (
+        "absent_503_after_teardown",
+        {"status.unknown_team"},
+        {
+            "teardown.removes",
+            "teardown.idempotent",
+            "reprovision.after_teardown",
+            "headers.identity_ignored",
+        },
+    ),
+    ("evicts_older_teams", {"status.summary"}, set()),
+    ("drops_repeated_teams", {"status.summary"}, set()),
+    ("summary_empties_after_teardown", {"status.summary"}, set()),
+    ("forgets_all_teams_on_restore", {"status.summary"}, set()),
+    ("summary_state_error_after_teardown", {"status.summary"}, set()),
+    ("status_leaks_reward_on_repeat", {"status.no_secrets"}, set()),
+    ("status_detail_string_after_restore", {"status.team"}, set()),
+    ("accepts_null_public_key", {"errors.provision_payload"}, set()),
+    ("accepts_wrong_type", {"errors.provision_payload"}, set()),
+    ("accepts_wrong_direction", {"errors.provision_payload"}, set()),
     ("accepts_missing_consumer_slot", {"errors.provision_payload"}, set()),
     ("accepts_empty_consumer_value", {"errors.provision_payload"}, set()),
     ("accepts_bad_token_value", {"errors.provision_payload"}, set()),
@@ -322,6 +363,7 @@ SLOW_VIOLATIONS = [
     ("provision_ready_team_no_auth", "credential.provision"),
     ("teardown_unready_team_no_auth", "credential.teardown"),
     ("repeat_status_409", "provision.idempotent"),
+    ("overlapping_repeat_404", "provision.idempotent"),
     ("status_wrong_team_id_while_provisioning", "status.team"),
     ("status_detail_string_while_provisioning", "status.team"),
     ("status_leaks_reward_while_provisioning", "status.no_secrets"),
@@ -388,9 +430,11 @@ def test_every_check_has_a_violation_that_fails_it() -> None:
 def valid_bodies(game: FixtureMinigame) -> dict[str, list[tuple[bytes, dict[str, Any]]]]:
     """Every well-formed provision body the game received, by team."""
     by_team: dict[str, list[tuple[bytes, dict[str, Any]]]] = {}
-    for method, target, body, _ in game.requests:
+    for method, target, body, authorization in game.requests:
         if method != "POST" or target != "/internal/provision":
             continue
+        if authorization != f"Bearer {TOKEN}":
+            continue  # a credential probe repeats a body too, and is no retry
         try:
             data = json.loads(body)
         except ValueError:

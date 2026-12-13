@@ -52,7 +52,7 @@ def _parser() -> argparse.ArgumentParser:
     add(
         "--solve-command",
         help="run once per solve with GF_BASE_URL, GF_TEAM_ID, GF_TEAM_HANDLE, GF_USER_ID and "
-        "GF_PLAYER_HANDLE set; required for solve_mode callback",
+        "GF_PLAYER_HANDLE set, its output discarded; required for solve_mode callback",
     )
     add("--callback-bind", default="127.0.0.1", help="address the callback listener binds")
     add("--callback-port", default=0, type=int, help="its port (default: any free one)")
@@ -107,7 +107,15 @@ def _solver(command: str, base_url: str, timeout: float) -> Solve:
             "GF_PLAYER_HANDLE": player.handle,
         }
         try:
-            finished = subprocess.run(argv, env=environment, timeout=timeout, check=False)
+            # A winning answer can carry the loot, so nothing the command says reaches the log.
+            finished = subprocess.run(
+                argv,
+                env=environment,
+                timeout=timeout,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         except subprocess.TimeoutExpired as error:
             raise SolveFailed(f"the solve command timed out after {timeout:g} s") from error
         except OSError as error:

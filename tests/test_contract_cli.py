@@ -104,6 +104,25 @@ def test_a_failing_solve_command_fails_delivery(
     assert reason in out
 
 
+@pytest.mark.parametrize("status", [0, 3], ids=["solved", "failed"])
+def test_nothing_the_solve_command_prints_reaches_the_log(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], status: int
+) -> None:
+    chatty = (
+        "import runpy, sys\n"
+        "print('LOOT-ON-STDOUT', flush=True)\n"
+        "print('LOOT-ON-STDERR', file=sys.stderr, flush=True)\n"
+        f"runpy.run_path({str(TESTS / 'solve_fixture.py')!r})\n"
+        f"sys.exit({status})"
+    )
+    command = shlex.join([sys.executable, "-c", chatty])
+    with FixtureMinigame(PUZZLE, TOKEN) as game:
+        code = main(arguments(tmp_path, game.url, PUZZLE_PATH, "--solve-command", command))
+    out, err = capfd.readouterr()
+    assert code == (1 if status else 0), out
+    assert "LOOT-ON" not in out + err
+
+
 def test_a_blank_solve_command_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

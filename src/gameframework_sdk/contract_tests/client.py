@@ -22,6 +22,7 @@ class Response:
     failure: str = ""
     attempts: int = 1
     headers: tuple[tuple[str, str], ...] = ()  # names in lower case
+    reason: str = ""
 
     @property
     def transient(self) -> bool:
@@ -70,7 +71,8 @@ class Client:
             connection.request(method, path, body=body, headers=headers)
             answer = connection.getresponse()
             received = tuple(sorted((name.lower(), value) for name, value in answer.getheaders()))
-            return Response(answer.status, answer.read(_BODY_LIMIT), headers=received)
+            body = answer.read(_BODY_LIMIT)
+            return Response(answer.status, body, headers=received, reason=answer.reason)
         except (OSError, HTTPException) as error:
             return Response(None, failure=type(error).__name__)
         finally:

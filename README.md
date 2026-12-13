@@ -6,7 +6,7 @@ Contract schemas, contract test suites, framework mock, and reusable CI workflow
 `gameframework-contract-check` plays the framework's side of the HTTP contract (sdk-contract-v1.md
 §4 and §5) against a running minigame: the four lifecycle endpoints, idempotent provision and
 teardown, the management credential (a `401` has an empty body and is the same response whatever
-was wrong), the error and retry semantics of §4.6, and for a `solve_mode: callback` game that the
+was wrong, and player identity headers do not replace the token), the error and retry semantics of §4.6, and for a `solve_mode: callback` game that the
 solve is reported to the URL and with the token the team was handed, once per team.
 
 It prints one line per check (`PASS`, `FAIL` or `BLOCKED`, meaning it could not be judged) and exits
@@ -21,14 +21,15 @@ set -euo pipefail
 dir=$(mktemp -d)                                   # outside the checkout
 # A name no other job on this runner can hold, so that the clean-up removes only what this run made.
 name="contract-check-$(uv run --no-project python -c 'import secrets; print(secrets.token_hex(8))')"
-trap 'docker rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT
+# Only the container this run created is removed: docker writes its id when the create succeeds.
+trap 'if [ -s "$dir/cid" ]; then docker rm -f "$(cat "$dir/cid")" >/dev/null || true; fi; rm -rf "$dir"' EXIT
 
 (umask 077; uv run --no-project python -c 'import secrets; print(secrets.token_hex(32))' > "$dir/token")
 sudo install -o root -g root -m 0400 "$dir/token" "$dir/management-token"    # as §4.1 delivers it
 echo 0.0.0.0/0 > "$dir/proxy-subnets"; chmod 0644 "$dir/proxy-subnets"       # test only
 
 docker build -t "$name" .
-docker run -d --name "$name" \
+docker run -d --name "$name" --cidfile "$dir/cid" \
   --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add SYS_CHROOT \
   --security-opt no-new-privileges \
   -v "$dir/management-token:/run/gameframework/management-token:ro" \
@@ -51,7 +52,8 @@ Only the game knows how it is won, so a `callback` game supplies `--solve-comman
 per solve with `GF_BASE_URL`, `GF_TEAM_ID`, `GF_TEAM_HANDLE`, `GF_USER_ID` and `GF_PLAYER_HANDLE`
 in its environment, and plays that one player to the win. It exits `0` once it has tried: a game
 refusing the second player of a team that already won is correct. Any other exit status fails the
-check.
+check. Its output is discarded, because a winning answer can carry the loot and a CI log is no place
+for it: run the script by hand to debug it.
 
 ### Wiring
 
