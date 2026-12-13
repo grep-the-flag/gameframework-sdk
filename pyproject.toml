@@ -4,9 +4,13 @@ version = "0.0.3"
 description = "Gameframework SDK contract schemas and validation"
 requires-python = ">=3.12"
 dependencies = [
+    "cryptography>=50.0.0",
     "jsonschema>=4.23",
     "pyyaml>=6",
 ]
+
+[project.scripts]
+gameframework-contract-check = "gameframework_sdk.contract_tests.cli:main"
 
 [dependency-groups]
 dev = [
