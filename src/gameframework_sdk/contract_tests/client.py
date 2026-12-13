@@ -33,7 +33,7 @@ class Response:
     def json(self) -> object:
         try:
             return json.loads(self.body)
-        except ValueError:
+        except (ValueError, RecursionError):  # nested beyond what can be read
             return None
 
     def object(self) -> dict[str, object]:

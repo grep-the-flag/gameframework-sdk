@@ -108,4 +108,9 @@ Lifecycle and timing:
 - a status query refused at the moment just before a repeated provision;
 - the first answer from health while the game is still starting: a single `401` there is not
   noticed;
+- a team that disappears late in the run, if the run created it but never waited for it to get
+  ready;
+- a secret in a `503` answer to a status call made without a valid token, when the next attempt
+  answers `401`;
+- a secret in a status answer that is sent in chunks and cut off half way;
 - an answer longer than 1 MiB is read only up to that size.

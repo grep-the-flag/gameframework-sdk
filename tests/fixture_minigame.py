@@ -2,7 +2,7 @@
 
 With no violation named it follows sdk-contract-v1.md §4 and §5. Each violation is one named switch
 that breaks one rule. Some switches are behaviour the contract allows instead: `flaky_*` (one of
-them cuts an answer off half way),
+them cuts an answer off half way, others bury a `503` in nested JSON), `summary_uppercase_ids`,
 `request_id_401`, `bearer_challenge_401`, `worker_header_401`, `distinct_404_bodies`,
 `callback_chunked`, `callback_escaped_token`, `callback_expects_continue` and
 `validates_callback_route`.
@@ -69,6 +69,7 @@ class FixtureMinigame:
         self.failures_left = 4
         self.refusals = 0
         self.doomed: set[str] = set()
+        self.healths = 0
         self.faulted: set[tuple[str, str, bytes]] = set()
         self.requests: list[tuple[str, str, bytes, str | None]] = []
         self.arrivals: list[float] = []
@@ -94,7 +95,10 @@ class FixtureMinigame:
                 except Drop:
                     self.close_connection = True
                     return
-                data = b"" if payload is None else json.dumps(payload).encode()
+                if isinstance(payload, bytes):
+                    data = payload
+                else:
+                    data = b"" if payload is None else json.dumps(payload).encode()
                 try:
                     more = dict(extra[0]) if extra else {}
                     self.send_response(status, more.pop(":reason", None))
@@ -105,7 +109,8 @@ class FixtureMinigame:
                         self.send_header(name, value)
                     self.end_headers()
                     if cut:
-                        data, self.close_connection = data[: len(data) // 2], True
+                        kept = len(data) - 1 if cut == "last-byte" else len(data) // 2
+                        data, self.close_connection = data[:kept], True
                     self.wfile.write(data)
                 except OSError:
                     pass
@@ -143,6 +148,11 @@ class FixtureMinigame:
         if (method, url.path) == ("POST", "/solve"):
             return self.solve(headers)
         if (method, url.path) == ("GET", "/internal/health"):
+            with self.lock:
+                self.healths += 1
+                second = self.healths == 2  # the first one only asks whether the game is up
+            if "flaky_cut_health" in self.broken and second:
+                return 200, b'{"status": "ok"}\n', {":cut": "last-byte"}
             return self.health(headers)
         endpoint = url.path.removeprefix("/internal/")
         if (method, endpoint) not in {
@@ -467,6 +477,8 @@ class FixtureMinigame:
                 for _ in range(record.get("copies", 1))
             ]
             entries += [{"team_id": team_id, "state": "ready"} for team_id in self.stale]
+        if "summary_uppercase_ids" in self.broken:
+            entries = [{**entry, "team_id": entry["team_id"].upper()} for entry in entries]
         if "summary_omits_team" in self.broken:
             entries = entries[:-1]
         if "summary_only_recent" in self.broken:
@@ -533,6 +545,9 @@ class FixtureMinigame:
             return 409, None
         if record.pop("vanish_once", False):
             return 404, None
+        for name, depth in (("flaky_nested_503", 5_000), ("flaky_endless_503", 200_000)):
+            if name in self.broken and self.first_time(f"nest {call}"):
+                return 503, b"[" * depth + b"]" * depth
         rewards = record["data"]["rewards"]
         spilled = {"detail": {"loot": [e["value"] for e in rewards.values()]}, "trace": "x" * 4000}
         if "status_503_leaks_reward" in self.broken and self.first_time(f"spill {call}"):

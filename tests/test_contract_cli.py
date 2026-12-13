@@ -232,13 +232,20 @@ def test_a_rejected_base_url_is_not_repeated(
 
 
 @pytest.mark.parametrize(
-    "extra", [["--token", "SUPERSECRET"], ["--base-uri=http://ci:SUPERSECRET@game"]]
+    "extra",
+    [
+        ["--token", "SUPERSECRET"],
+        ["--base-uri=http://ci:SUPERSECRET@game"],
+        ["--token", "-SUPERSECRET"],
+        ["-pSUPERSECRET"],
+    ],
+    ids=["separate", "attached", "value-starting-with-a-dash", "short-option"],
 )
-def test_an_unrecognized_argument_is_named_without_its_value(
+def test_an_unrecognized_argument_is_refused_without_repeating_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str]
 ) -> None:
     error = usage_error([*arguments(tmp_path, URL), *extra], capsys)
-    assert extra[0].split("=")[0] in error
+    assert "unrecognized arguments" in error
     assert "SUPERSECRET" not in error
 
 

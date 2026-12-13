@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, cast
 
-from gameframework_sdk.contract_tests.client import Client, Response
+from gameframework_sdk.contract_tests.client import ATTEMPTS, Client, Response
 from gameframework_sdk.contract_tests.framework import (
     CallbackListener,
     Delivery,
@@ -118,6 +118,8 @@ def _entries(response: Response) -> list[tuple[str | None, str | None]]:
     for item in cast("list[object]", teams) if isinstance(teams, list) else []:
         entry = cast("dict[str, object]", item) if isinstance(item, dict) else {}
         team_id, state = entry.get("team_id"), entry.get("state")
+        if isinstance(team_id, str) and _is_uuid(team_id):
+            team_id = str(uuid.UUID(team_id))  # one id, however it is spelled
         entries.append(
             (
                 team_id if isinstance(team_id, str) else None,
@@ -129,15 +131,17 @@ def _entries(response: Response) -> list[tuple[str | None, str | None]]:
 
 def _strings(value: object) -> Iterator[str]:
     """Every string in a parsed JSON value, so that escaping cannot hide one."""
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for key, item in cast("dict[str, object]", value).items():
-            yield key
-            yield from _strings(item)
-    elif isinstance(value, list):
-        for item in cast("list[object]", value):
-            yield from _strings(item)
+    pending = [value]  # not recursion: the game decides how deep its JSON goes
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            for key, inner in cast("dict[str, object]", item).items():
+                yield key
+                pending.append(inner)
+        elif isinstance(item, list):
+            pending.extend(cast("list[object]", item))
 
 
 class Instance:
@@ -322,6 +326,10 @@ def _health(instance: Instance) -> None:
         ({"Authorization": "Bearer wrong"}, "with a wrong token"),
     ):
         response = instance.client.send("GET", "/internal/health", None, headers)
+        for _ in range(ATTEMPTS - 1):
+            if response.failure != "IncompleteRead":  # only a cut answer is asked for again
+                break
+            response = instance.client.send("GET", "/internal/health", None, headers)
         _expect(
             response.status == 200 and response.json() == {"status": "ok"},
             f'health {label} answered {response}; expected 200 with exactly {{"status": "ok"}}',
