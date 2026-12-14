@@ -32,12 +32,17 @@ trap 'if [ -s "$dir/cid" ]; then docker rm -f "$(cat "$dir/cid")" >/dev/null || 
 
 (umask 077; uv run --no-project python -c 'import secrets; print(secrets.token_hex(32))' > "$dir/token")
 sudo install -o root -g root -m 0400 "$dir/token" "$dir/management-token"    # as §4.1 delivers it
-echo 0.0.0.0/0 > "$dir/proxy-subnets"; chmod 0644 "$dir/proxy-subnets"       # test only
+echo 0.0.0.0/0 > "$dir/proxy-subnets"; chmod 0444 "$dir/proxy-subnets"       # test only
+
+# The limits the agent applies, from the manifest's `resources` (256 pids when it names none)
+limits=$(uv run --no-project --with pyyaml python -c 'import yaml; r = yaml.safe_load(open("minigame.yaml"))["resources"]; print(r["cpu"], r["memory"], r.get("pids", 256))')
+read -r cpus memory pids <<<"$limits"
 
 docker build -t "$name" .
 docker run -d --name "$name" --cidfile "$dir/cid" \
   --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add SYS_CHROOT \
   --security-opt no-new-privileges \
+  --cpus "$cpus" --memory "$memory" --pids-limit "$pids" \
   -v "$dir/management-token:/run/gameframework/management-token:ro" \
   -v "$dir/proxy-subnets:/run/gameframework/proxy-subnets:ro" \
   --add-host callback.test:host-gateway \
@@ -49,8 +54,19 @@ uvx --from git+https://github.com/grep-the-flag/gameframework-sdk@v0.0.4 gamefra
   --solve-command ./ci/solve.sh                    # the last two lines: callback games only
 ```
 
-Two things here differ from production and exist only for the test: the published loopback port on
-a network that is not `internal`, and a `proxy-subnets` file that lets the runner act as the proxy.
+The capabilities, `no-new-privileges` and the three limits are what the agent sets on a minigame's
+container. What differs from production:
+
+- the container is on Docker's default network: it reaches the internet and resolves names, where a
+  production instance has `internal` networks only and resolves no name outside them;
+- its HTTP port is published on the runner's loopback, where production publishes none;
+- `proxy-subnets` names `0.0.0.0/0`, which lets the runner act as the proxy, where production names
+  the proxy's attachment alone;
+- the two files under `/run/gameframework/` are read-only bind mounts, where production copies them
+  into the container;
+- the runner's Docker daemon decides the rest of the confinement: production expects user-namespace
+  remap (the run preflight warns without it), a CI runner normally has none;
+- only the main container runs: a companion, its game network and its `peer-token` are missing.
 
 ### Driving a callback game to a win
 
