@@ -38,3 +38,13 @@ def test_built_wheel_ships_a_py_typed_marker(tmp_path: Path) -> None:
     with zipfile.ZipFile(wheel_path) as wheel:
         names = wheel.namelist()
     assert "gameframework_sdk/py.typed" in names
+
+
+def test_built_wheel_ships_the_contract_check_command(tmp_path: Path) -> None:
+    wheel_path = _build_wheel(tmp_path)
+    with zipfile.ZipFile(wheel_path) as wheel:
+        names = wheel.namelist()
+        entry_points = next(n for n in names if n.endswith(".dist-info/entry_points.txt"))
+        declared = wheel.read(entry_points).decode()
+    assert "gameframework_sdk/contract_tests/checks.py" in names
+    assert "gameframework-contract-check = gameframework_sdk.contract_tests.cli:main" in declared
