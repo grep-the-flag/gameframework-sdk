@@ -21,7 +21,8 @@ fi
 exit 0
 """
 UV = f"""#!/bin/sh
-shift 3
+while [ "$1" != python ]; do shift; done
+shift
 exec {sys.executable} "$@"
 """
 SUDO = """#!/bin/sh
@@ -39,8 +40,12 @@ def recipe() -> str:
     return re.findall(r"```bash\n(.*?)```", section, re.DOTALL)[0]
 
 
-def docker_calls(tmp_path: Path, fails: str) -> list[list[str]]:
+MANIFEST = 'resources: {cpu: "0.25", memory: 512M, pids: 1024}\n'
+
+
+def docker_calls(tmp_path: Path, fails: str, manifest: str = MANIFEST) -> list[list[str]]:
     """Run the recipe once; `fails` names the docker subcommand that exits non-zero."""
+    (tmp_path / "minigame.yaml").write_text(manifest)
     tools = tmp_path / "bin"
     tools.mkdir(exist_ok=True)
     stubs = (
@@ -62,12 +67,12 @@ def docker_calls(tmp_path: Path, fails: str) -> list[list[str]]:
         "WORK": str(work),
     }
     subprocess.run(["bash", "-c", recipe()], env=environment, cwd=tmp_path, check=False)
-    assert log.read_text(), "the recipe never reached docker"
     assert not work.exists(), "the credential directory was left behind"
     return [line.split() for line in log.read_text().splitlines()]
 
 
 def removed(calls: list[list[str]]) -> list[str]:
+    assert calls, "the recipe never reached docker"
     return [call[-1] for call in calls if call[0] == "rm"]
 
 
@@ -86,3 +91,25 @@ def test_each_run_names_its_container_afresh(tmp_path: Path) -> None:
     names = [c[c.index("--name") + 1] for calls in runs for c in calls if c[0] == "run"]
     assert len(set(names)) == 2
     assert all(re.fullmatch(r"contract-check-[0-9a-f]{16}", name) for name in names)
+
+
+def limits(calls: list[list[str]]) -> dict[str, str]:
+    (run,) = [call for call in calls if call[0] == "run"]
+    return {flag: run[run.index(flag) + 1] for flag in ("--cpus", "--memory", "--pids-limit")}
+
+
+def test_the_recipe_applies_the_manifests_limits(tmp_path: Path) -> None:
+    assert limits(docker_calls(tmp_path, fails="")) == {
+        "--cpus": "0.25",
+        "--memory": "512M",
+        "--pids-limit": "1024",
+    }
+
+
+def test_a_manifest_without_pids_gets_the_agents_default(tmp_path: Path) -> None:
+    manifest = 'resources: {cpu: "1", memory: 64M}\n'
+    assert limits(docker_calls(tmp_path, fails="", manifest=manifest))["--pids-limit"] == "256"
+
+
+def test_a_manifest_without_resources_builds_and_starts_nothing(tmp_path: Path) -> None:
+    assert docker_calls(tmp_path, fails="", manifest="id: no-resources\n") == []
