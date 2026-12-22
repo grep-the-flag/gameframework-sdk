@@ -72,6 +72,7 @@ def test_minigame_value_with_a_trailing_newline_fails(path: str, value: object) 
         ("contract", ">=0.1,<1.0\n"),
         ("id", "demo-heist\n"),
         ("version", "0.1.0\n"),
+        ("theme", "default\n"),
         ("story", {"en\n": "One story."}),
         ("challenges/0/id", "entry\n"),
         ("challenges/0/minigame/id", "slide-puzzle\n"),
@@ -110,6 +111,7 @@ def test_minigame_value_with_non_ascii_digits_fails(path: str, value: str) -> No
     [
         ("contract", ">=0.1,<١.0"),
         ("version", "0.١.0"),
+        ("theme", "٠٠"),
         ("challenges/0/minigame/version", ">=١.0,<2.0"),
     ],
 )

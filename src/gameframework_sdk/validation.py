@@ -1,6 +1,7 @@
 import json
 from collections.abc import Collection, Iterable, Iterator
 from importlib.resources import files
+from itertools import islice
 from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator
@@ -307,12 +308,73 @@ def _parse_reference(body: str) -> tuple[str | None, str, int | None] | None:
     return minigame_id, attribute, int(rest[0])
 
 
+# Check 13 reports at most this many errors, both of its halves together, and then
+# one line naming how many more there were. A language map can hold many keys that
+# share one string (a YAML alias builds exactly that), so the errors a small
+# document could name are not bounded by its size.
+_MAX_PLACEHOLDER_ERRORS = 100
+# A reported placeholder is cut to this many characters, the last of them `…`.
+_PLACEHOLDER_EXCERPT = 64
+
+
+def _excerpt(raw: str) -> str:
+    if len(raw) <= _PLACEHOLDER_EXCERPT:
+        return raw
+    return raw[: _PLACEHOLDER_EXCERPT - 1] + "…"
+
+
+def _encodable(message: str) -> str:
+    """`message` with an unpaired surrogate written out as `\\udXXX`.
+
+    YAML's `"\\uD800"` builds a string UTF-8 cannot encode, and the caller puts
+    these errors into a JSON answer.
+    """
+    return message.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _bounded(errors: Iterator[str]) -> list[str]:
+    """The first `_MAX_PLACEHOLDER_ERRORS` of `errors`, then `and K more`.
+
+    `errors` is read lazily and what follows the cap is counted, never kept, so
+    the memory used does not grow with the errors a document could name. A
+    document over the cap is still refused: the list is not empty.
+    """
+    head = [_encodable(error) for error in islice(errors, _MAX_PLACEHOLDER_ERRORS)]
+    more = sum(1 for _ in errors)
+    return [*head, f"and {more} more"] if more else head
+
+
+def _forbidden_placeholder_errors(
+    manifest: dict[str, Any], challenges: list[dict[str, Any]]
+) -> Iterator[str]:
+    """§3.4 check 13, second half: no placeholder in `name` or `challenges[].title`.
+
+    The framework serves those two fields as written and substitutes nothing
+    in them, so a `{{…}}` there would reach a player literally. `{{` always
+    opens a placeholder and §3.2 defines no escape, so the rule is on the
+    opener: a well-formed one, an unknown one and an unterminated one are
+    refused alike, and a lone `}}` opens nothing. Every language of both maps
+    is checked, and the document alone is read, so this runs with or without a
+    resolver. The errors are produced one at a time (`_bounded`).
+    """
+    fields: list[tuple[str, dict[str, str], str]] = [("name", manifest["name"], "the event name")]
+    fields += [(f"challenges/{c['id']}/title", c["title"], "a challenge title") for c in challenges]
+    return (
+        f"{where}/{language}: placeholder '{_excerpt(raw)}' is not allowed in {what} — "
+        "placeholders are allowed in story and challenges[].text only"
+        for where, language_map, what in fields
+        for language, text in language_map.items()
+        for raw, _ in _placeholders(text)
+    )
+
+
 def _placeholder_errors(
     manifest: dict[str, Any],
     challenges: list[dict[str, Any]],
     resolved: dict[str, dict[str, Any]],
 ) -> list[str]:
-    """§3.4 check 13: access placeholders in `story` and `challenges[].text`.
+    """§3.4 check 13: access placeholders in `story` and `challenges[].text`,
+    and none in `name` or `challenges[].title` (`_forbidden_placeholder_errors`).
 
     A host port is allocated when the run is created, long after these texts
     were written (§4.1), so the text carries a placeholder and the framework
@@ -332,22 +394,36 @@ def _placeholder_errors(
     game lives. That half — and whether a container-port suffix is required
     or valid — needs the referenced manifest and is skipped when none was
     resolved, exactly as checks 1-4 are.
+
+    At most `_MAX_PLACEHOLDER_ERRORS` errors are reported, both halves together,
+    then one line `and K more`; each reported placeholder is cut to
+    `_PLACEHOLDER_EXCERPT` characters (`_bounded`, `_excerpt`).
     """
+    return _bounded(_placeholder_diagnostics(manifest, challenges, resolved))
+
+
+def _placeholder_diagnostics(
+    manifest: dict[str, Any],
+    challenges: list[dict[str, Any]],
+    resolved: dict[str, dict[str, Any]],
+) -> Iterator[str]:
+    """Every error of check 13, in order, one at a time."""
     event_minigames = {c["minigame"]["id"] for c in challenges}
     texts: list[tuple[str, dict[str, str], str | None]] = [("story", manifest["story"], None)]
     texts += [(f"challenges/{c['id']}/text", c["text"], c["minigame"]["id"]) for c in challenges]
 
-    errors: list[str] = []
+    yield from _forbidden_placeholder_errors(manifest, challenges)
     for where, language_map, scope in texts:
         for language, text in language_map.items():
             at = f"{where}/{language}"
             for raw, body in _placeholders(text):
+                shown = _excerpt(raw)
                 if body is None:
-                    errors.append(f"{at}: unterminated placeholder '{raw}'")
+                    yield f"{at}: unterminated placeholder '{shown}'"
                     continue
                 reference = _parse_reference(body)
                 if reference is None:
-                    errors.append(f"{at}: unknown placeholder '{raw}'")
+                    yield f"{at}: unknown placeholder '{shown}'"
                     continue
 
                 minigame_id, attribute, container_port = reference
@@ -355,16 +431,16 @@ def _placeholder_errors(
                     continue
                 if minigame_id is None:
                     if scope is None:
-                        errors.append(
-                            f"{at}: placeholder '{raw}' must name its minigame — "
+                        yield (
+                            f"{at}: placeholder '{shown}' must name its minigame — "
                             "the story has no challenge scope"
                         )
                         continue
                     minigame_id = scope
                 elif minigame_id not in event_minigames:
-                    errors.append(
-                        f"{at}: placeholder '{raw}' names minigame '{minigame_id}', "
-                        "which no challenge in this event references"
+                    yield (
+                        f"{at}: placeholder '{shown}' names minigame "
+                        f"'{_excerpt(minigame_id)}', which no challenge in this event references"
                     )
                     continue
 
@@ -373,24 +449,23 @@ def _placeholder_errors(
                     continue
                 declared = _tcp_ports(referenced)
                 if not declared:
-                    errors.append(
-                        f"{at}: placeholder '{raw}' reads the TCP tier, but minigame "
+                    yield (
+                        f"{at}: placeholder '{shown}' reads the TCP tier, but minigame "
                         f"'{minigame_id}' declares no tcp_ports"
                     )
                 elif attribute != "port":
                     continue
                 elif container_port is None and len(declared) > 1:
-                    errors.append(
-                        f"{at}: placeholder '{raw}' is ambiguous — minigame "
+                    yield (
+                        f"{at}: placeholder '{shown}' is ambiguous — minigame "
                         f"'{minigame_id}' declares container ports "
                         f"{', '.join(str(p) for p in declared)}"
                     )
                 elif container_port is not None and container_port not in declared:
-                    errors.append(
-                        f"{at}: placeholder '{raw}' names container port {container_port}, "
+                    yield (
+                        f"{at}: placeholder '{shown}' names container port {container_port}, "
                         f"which minigame '{minigame_id}' does not declare"
                     )
-    return errors
 
 
 def _addresses_port(text: str, minigame_id: str, scope: str | None) -> bool:
@@ -558,10 +633,12 @@ def validate_event(
     checks 1-4 and is skipped without one.
 
     Check 13 validates the access placeholders in `story` and
-    `challenges[].text` (`_placeholder_errors`). It straddles the same line:
-    its grammar and event-scope half needs only this document, while the
-    part reading a referenced manifest's `tcp_ports` is skipped along with
-    checks 1-4 when no resolver is given.
+    `challenges[].text` (`_placeholder_errors`), and refuses any placeholder
+    in `name` and `challenges[].title` (`_forbidden_placeholder_errors`). It
+    straddles the same line: its grammar, event-scope and forbidden-field
+    halves need only this document, while the part reading a referenced
+    manifest's `tcp_ports` is skipped along with checks 1-4 when no resolver
+    is given.
 
     Check 15 (`_tcp_address_errors`) is the mirror of that: where check 13
     asks whether the placeholders present are correct, it asks whether a
