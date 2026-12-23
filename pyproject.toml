@@ -1,6 +1,6 @@
 [project]
 name = "gameframework-sdk"
-version = "0.0.4"
+version = "0.0.5"
 description = "Gameframework SDK contract schemas and validation"
 requires-python = ">=3.12"
 dependencies = [
