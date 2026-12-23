@@ -1,4 +1,6 @@
 import copy
+import string
+import tracemalloc
 from pathlib import Path
 from typing import Any
 
@@ -889,3 +891,255 @@ def test_an_invalid_manifest_referenced_by_two_challenges_is_reported_once() -> 
         "challenges: duplicate minigame id 'writable-cron-job'",
         "minigame 'writable-cron-job': <root>: 'http' is a required property",
     ]
+
+
+# --- §3.4 check 13, second half: no placeholder in `name` or `challenges[].title`.
+# `{{` always opens a placeholder and there is no escape (§3.2), so the rule is on
+# the opener. It reads the document alone, with or without a resolver.
+
+NOT_ALLOWED = "placeholders are allowed in story and challenges[].text only"
+
+
+def name_error(language: str, raw: str) -> str:
+    return f"name/{language}: placeholder '{raw}' is not allowed in the event name — {NOT_ALLOWED}"
+
+
+def title_error(language: str, raw: str, challenge: str = "entry") -> str:
+    return (
+        f"challenges/{challenge}/title/{language}: placeholder '{raw}' is not allowed in "
+        f"a challenge title — {NOT_ALLOWED}"
+    )
+
+
+def with_name(name: dict[str, str]) -> dict[str, Any]:
+    manifest = load("event_valid.yaml")
+    manifest["name"] = name
+    return manifest
+
+
+def with_title(title: dict[str, str], challenge: int = 0) -> dict[str, Any]:
+    manifest = load("event_valid.yaml")
+    manifest["challenges"][challenge]["title"] = title
+    return manifest
+
+
+@pytest.mark.parametrize("language", ["en", "de", "en-US"])
+def test_placeholder_in_the_event_name_fails_in_every_language(language: str) -> None:
+    name = {"en": "The Demo Heist", "de": "Der Demo-Coup", "en-US": "The Demo Heist"}
+    name[language] = "The {{team.handle}} Heist"
+    assert validate_event(with_name(name)) == [name_error(language, "{{team.handle}}")]
+
+
+@pytest.mark.parametrize("language", ["en", "de", "en-US"])
+def test_placeholder_in_a_challenge_title_fails_in_every_language(language: str) -> None:
+    title = {"en": "Break In", "de": "Einbruch", "en-US": "Break In"}
+    title[language] = "{{minigame.port}} In"
+    assert validate_event(with_title(title)) == [title_error(language, "{{minigame.port}}")]
+
+
+def test_placeholder_in_the_title_of_a_later_challenge_names_that_challenge() -> None:
+    manifest = with_title({"en": "Own {{team.handle}}"}, challenge=1)
+    assert validate_event(manifest) == [title_error("en", "{{team.handle}}", "escalate")]
+
+
+@pytest.mark.parametrize("opener", ["{{player.handle}}", "{{unknown}}", "{{ team.handle }}"])
+def test_every_opener_is_refused_in_a_name_and_a_title_whatever_it_names(opener: str) -> None:
+    assert validate_event(with_name({"en": f"The {opener} Heist"})) == [name_error("en", opener)]
+    assert validate_event(with_title({"en": f"A {opener} In"})) == [title_error("en", opener)]
+
+
+def test_an_unterminated_opener_is_refused_in_a_name_and_a_title() -> None:
+    assert validate_event(with_name({"en": "The {{x Heist"})) == [name_error("en", "{{x Heist")]
+    assert validate_event(with_title({"en": "A {{x In"})) == [title_error("en", "{{x In")]
+
+
+def test_each_opener_in_one_value_is_reported() -> None:
+    assert validate_event(with_name({"en": "{{a}} and {{b}}"})) == [
+        name_error("en", "{{a}}"),
+        name_error("en", "{{b}}"),
+    ]
+    # An unterminated opener ends the scan, as it does for a text (check 13's
+    # first half): what follows it is one unparsable run.
+    assert validate_event(with_title({"en": "{{a}} {{b"})) == [
+        title_error("en", "{{a}}"),
+        title_error("en", "{{b"),
+    ]
+
+
+def test_a_closing_brace_pair_alone_passes_in_a_name_and_a_title() -> None:
+    manifest = with_name({"en": "Closing }} only"})
+    manifest["challenges"][0]["title"] = {"en": "Also }} only"}
+    assert validate_event(manifest) == []
+    assert validate_event(manifest, resolver=resolver()) == []
+
+
+def test_the_rule_runs_with_and_without_a_resolver_alike() -> None:
+    manifest = with_title({"en": "Hi {{team.handle}}"})
+    expected = [title_error("en", "{{team.handle}}")]
+    assert validate_event(manifest) == expected
+    assert validate_event(manifest, resolver=resolver()) == expected
+
+
+def test_the_same_placeholder_is_refused_in_a_title_and_valid_in_the_text() -> None:
+    manifest = with_title({"en": "Hi {{team.handle}}"})
+    manifest["challenges"][0]["text"] = {"en": "Hi {{team.handle}}"}
+    assert validate_event(manifest, resolver=resolver()) == [title_error("en", "{{team.handle}}")]
+    manifest["challenges"][0]["title"] = {"en": "Break In"}
+    assert validate_event(manifest, resolver=resolver()) == []
+
+
+def test_placeholders_in_the_story_and_in_a_text_pass_beside_a_clean_name_and_title() -> None:
+    manifest = with_text(
+        "Use it: ssh {{player.handle}}@{{minigame.host}} -p {{minigame.port}}",
+        story="The box waits at {{minigame.writable-cron-job.port}}.",
+    )
+    assert validate_event(manifest, resolver=resolver()) == []
+
+
+# --- §3.1 `theme`: the slug grammar of the contract's other ids.
+
+
+@pytest.mark.parametrize("theme", ["default", "midnight-heist", "ab", "ab-", "a" * 63, "0-9"])
+def test_a_well_formed_theme_validates(theme: str) -> None:
+    manifest = load("event_valid.yaml")
+    manifest["theme"] = theme
+    assert validate_event(manifest) == []
+
+
+def test_an_omitted_theme_validates() -> None:
+    manifest = load("event_valid.yaml")
+    del manifest["theme"]
+    assert validate_event(manifest) == []
+
+
+@pytest.mark.parametrize(
+    "theme",
+    [
+        "Bad Theme",
+        "",
+        "x",
+        "-ab",
+        "UPPER",
+        "a" * 64,
+        "default\n",
+        " default",
+        "thème",
+        "under_score",
+        0,
+        False,
+        None,
+        [],
+        {},
+        {"en": "default"},
+    ],
+    ids=repr,
+)
+def test_a_theme_outside_the_grammar_fails_with_the_sdk_error(theme: object) -> None:
+    manifest = load("event_valid.yaml")
+    manifest["theme"] = theme
+    errors = validate_event(manifest)
+    assert errors != []
+    assert all(error.startswith("theme: ") for error in errors)
+
+
+# --- §3.4 check 13 reports a bounded list: at most 100 errors, both halves together,
+# then one line naming how many more. A document over the cap is still refused. Each
+# reported placeholder is cut to 64 characters, and an unpaired surrogate in it is
+# escaped, so the core's JSON answer cannot fail on it.
+
+
+def many_openers(count: int) -> str:
+    return "{{a}} " * count
+
+
+def test_check_13_reports_at_most_a_hundred_errors_and_then_how_many_more() -> None:
+    errors = validate_event(with_name({"en": many_openers(250)}))
+    assert errors[:100] == [name_error("en", "{{a}}")] * 100
+    assert errors[100:] == ["and 150 more"]
+
+
+def test_check_13_reports_exactly_a_hundred_errors_without_a_last_line() -> None:
+    assert validate_event(with_name({"en": many_openers(100)})) == [name_error("en", "{{a}}")] * 100
+
+
+def test_check_13_names_one_more_when_it_is_one_over_the_cap() -> None:
+    errors = validate_event(with_name({"en": many_openers(101)}))
+    assert errors == [name_error("en", "{{a}}")] * 100 + ["and 1 more"]
+
+
+def test_check_13_counts_both_halves_against_one_cap() -> None:
+    manifest = with_text(story="{{x}} " * 70)
+    manifest["name"] = {"en": many_openers(60)}
+    errors = validate_event(manifest)
+    assert errors[:60] == [name_error("en", "{{a}}")] * 60
+    assert errors[60:100] == ["story/en: unknown placeholder '{{x}}'"] * 40
+    assert errors[100:] == ["and 30 more"]
+
+
+def test_check_13_stays_bounded_when_many_languages_share_one_value() -> None:
+    # A YAML alias gives every language the one string object: the document is a
+    # few kilobytes, and the errors it could name are 300 000.
+    shared = many_openers(2000)
+    languages = [a + b for a in string.ascii_lowercase for b in string.ascii_lowercase][:150]
+    manifest = with_name({language: shared for language in languages})
+    tracemalloc.start()
+    try:
+        errors = validate_event(manifest)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(errors) == 101
+    assert errors[-1] == "and 299900 more"
+    assert peak < 10_000_000
+
+
+def excerpt(raw: str) -> str:
+    return raw if len(raw) <= 64 else raw[:63] + "…"
+
+
+def test_a_reported_placeholder_is_cut_to_sixty_four_characters() -> None:
+    long = "{{" + "x" * 200
+    assert validate_event(with_name({"en": long})) == [name_error("en", excerpt(long))]
+    assert len(excerpt(long)) == 64
+    assert validate_event(with_title({"en": long})) == [title_error("en", excerpt(long))]
+
+
+def test_a_placeholder_of_exactly_sixty_four_characters_is_not_cut() -> None:
+    exact = "{{" + "x" * 60 + "}}"
+    assert len(exact) == 64
+    assert validate_event(with_name({"en": exact})) == [name_error("en", exact)]
+    over = "{{" + "x" * 61 + "}}"
+    assert validate_event(with_name({"en": over})) == [name_error("en", excerpt(over))]
+
+
+def test_the_story_and_text_half_cuts_a_reported_placeholder_too() -> None:
+    long = "{{" + "y" * 100 + "}}"
+    assert validate_event(with_text(story=long)) == [
+        f"story/en: unknown placeholder '{excerpt(long)}'"
+    ]
+    named = "{{minigame." + "z" * 100 + ".port}}"
+    assert validate_event(with_text(story=named)) == [
+        f"story/en: placeholder '{excerpt(named)}' names minigame '{excerpt('z' * 100)}', "
+        "which no challenge in this event references"
+    ]
+
+
+def test_an_unpaired_surrogate_in_a_placeholder_is_escaped_and_the_error_encodes() -> None:
+    # YAML's `"\uD800"` builds exactly this string; UTF-8 cannot encode it.
+    errors = validate_event(with_title({"en": "{{\ud800}}"}))
+    assert errors == [title_error("en", r"{{\ud800}}")]
+    errors += validate_event(with_text(story="{{\ud800}}"))
+    assert errors[1] == r"story/en: unknown placeholder '{{\ud800}}'"
+    assert "".join(errors).encode("utf-8")
+
+
+def test_ordinary_unicode_in_a_placeholder_is_kept() -> None:
+    assert validate_event(with_title({"en": "{{é‮}}"})) == [title_error("en", "{{é‮}}")]
+
+
+def test_the_same_reference_is_valid_in_the_story_and_in_a_text() -> None:
+    manifest = with_text(
+        "Hi {{player.handle}} on {{team.handle}}: {{minigame.port}}",
+        story="Hi {{player.handle}} on {{team.handle}}",
+    )
+    assert validate_event(manifest, resolver=resolver()) == []

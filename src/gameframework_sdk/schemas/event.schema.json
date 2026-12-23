@@ -18,7 +18,7 @@
     "scoring": {"enum": ["casual", "challenge"]},
     "unlock_mode": {"enum": ["manual", "guided"]},
     "participation_mode": {"enum": ["teams", "solo"], "default": "teams", "description": "§3.1: `solo` models teams of one — the import creates one team per participant; nothing else in the document branches on it."},
-    "theme": {"type": "string", "minLength": 1},
+    "theme": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
     "challenges": {
       "type": "array",
       "minItems": 1,
