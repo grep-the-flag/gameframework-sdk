@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://grep-the-flag.github.io/gameframework-sdk/event.schema.json",
+  "title": "event.yaml",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "contract", "id", "version", "name", "story", "scoring", "unlock_mode", "challenges"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "contract": {"type": "string", "pattern": "^>=[0-9]+\\.[0-9]+,<[0-9]+\\.[0-9]+(?![\\s\\S])", "description": "SDK contract version range, fixed grammar (sdk-contract-v1.md §2.1, decided 2026-08-07): exactly one comparator pair `>=A.B,<C.D`, no whitespace, bounds MAJOR.MINOR."},
+    "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
+    "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-.]+)?(\\+[0-9A-Za-z-.]+)?(?![\\s\\S])"},
+    "name": {"$ref": "#/$defs/langMap"},
+    "story": {
+      "$ref": "#/$defs/langMap",
+      "description": "§3.1: one continuous narrative, no chapters. May carry access placeholders (§3.2) that the framework substitutes per team when it serves the story: {{minigame.<id>.host}}, {{minigame.<id>.port}}, {{minigame.<id>.port.<container_port>}}, {{player.handle}}, {{team.handle}}. A placeholder here must name its minigame - the story belongs to no challenge, so the short {{minigame.port}} form has no scope to resolve against (§3.4 check 13)."
+    },
+    "scoring": {"enum": ["casual", "challenge"]},
+    "unlock_mode": {"enum": ["manual", "guided"]},
+    "participation_mode": {"enum": ["teams", "solo"], "default": "teams", "description": "§3.1: `solo` models teams of one — the import creates one team per participant; nothing else in the document branches on it."},
+    "theme": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
+    "challenges": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "order", "title", "text", "minigame", "points"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
+          "order": {"type": "integer", "minimum": 1},
+          "title": {"$ref": "#/$defs/langMap"},
+          "text": {
+            "$ref": "#/$defs/langMap",
+            "description": "§3.2: hidden until the team starts the challenge. May carry access placeholders, including the short form {{minigame.host}} / {{minigame.port}} / {{minigame.port.<container_port>}}, which resolves against this challenge's own minigame. Both host and port address the TCP tier only and are rejected against a minigame declaring no tcp_ports on either container; the container port is required when the tcp_ports lists of both containers together hold more than one port (§3.4 check 13)."
+          },
+          "minigame": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "version"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
+              "version": {"type": "string", "pattern": "^>=[0-9]+\\.[0-9]+,<[0-9]+\\.[0-9]+(?![\\s\\S])", "description": "SemVer range over the referenced minigame's own version — same fixed range grammar as `contract` (§3.2), but a different axis."},
+              "host_label": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])", "description": "§3.2: the DNS label this game's HTTP tier is published under (`<host_label>.<event_domain>`). Optional, defaulting to the minigame id — an event-authoring field, deliberately not a manifest field: the label belongs to the story. Same slug grammar as an id; unique within the event over the *effective* labels (after defaulting) and none of the installation's reserved host labels, `callback` always among them (§3.4 check 14). Never rendered to players."}
+            }
+          },
+          "points": {"type": "integer", "minimum": 0},
+          "hint_cost": {"type": "integer", "minimum": 0},
+          "hint_cap": {"type": "integer", "minimum": 0},
+          "depends_on": {"type": "array", "items": {"type": "string"}},
+          "rewards": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "produces": {"type": "array", "items": {"$ref": "#/$defs/rewardDecl"}},
+              "consumes": {"type": "array", "items": {"$ref": "#/$defs/rewardConsumeDecl"}}
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "langMap": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"type": "string", "pattern": "^[a-z]{2}(-[A-Z]{2})?(?![\\s\\S])"},
+      "additionalProperties": {"type": "string", "minLength": 1}
+    },
+    "rewardDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,62}(?![\\s\\S])"},
+        "type": {"enum": ["ssh_keypair", "password", "token", "ssl_cert"]}
+      }
+    },
+    "rewardConsumeDecl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,62}(?![\\s\\S])"}
+      }
+    }
+  }
+}
