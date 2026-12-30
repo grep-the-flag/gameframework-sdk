@@ -4,7 +4,7 @@
   "title": "minigame.yaml",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "contract", "id", "version", "name", "description", "image", "http", "resources"],
+  "required": ["schema_version", "contract", "id", "version", "name", "description", "image", "http", "resources", "obstacles"],
   "properties": {
     "schema_version": {"const": 1},
     "contract": {"type": "string", "pattern": "^>=[0-9]+\\.[0-9]+,<[0-9]+\\.[0-9]+(?![\\s\\S])", "description": "SDK contract version range, fixed grammar (sdk-contract-v1.md §2.1, decided 2026-08-07): exactly one comparator pair `>=A.B,<C.D`, no whitespace, bounds MAJOR.MINOR."},
@@ -68,6 +68,13 @@
           "maxContains": 1
         }
       }
+    },
+    "obstacles": {
+      "description": "§2.1 (ADR-0023): the places where a team gets stuck in this game's mechanics, and the help for each. The ids are unique within this manifest and the texts are plain text: any `{{` in them is refused (both checked by the validator).",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {"$ref": "#/$defs/obstacle"}
     },
     "resources": {
       "type": "object",
@@ -146,6 +153,18 @@
       "minProperties": 1,
       "propertyNames": {"type": "string", "pattern": "^[a-z]{2}(-[A-Z]{2})?(?![\\s\\S])"},
       "additionalProperties": {"type": "string", "minLength": 1}
+    },
+    "obstacle": {
+      "description": "§2.1: where a team gets stuck, and the help for it. `label` names a state, never a way out; `nudge` is the free first step; `hints` run from vague to concrete.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "nudge", "hints"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
+        "label": {"$ref": "#/$defs/langMap"},
+        "nudge": {"$ref": "#/$defs/langMap"},
+        "hints": {"type": "array", "minItems": 1, "maxItems": 5, "items": {"$ref": "#/$defs/langMap"}}
+      }
     },
     "port": {"type": "integer", "minimum": 1, "maximum": 65535},
     "alias": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,62}(?![\\s\\S])"},

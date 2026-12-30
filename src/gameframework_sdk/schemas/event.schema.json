@@ -19,6 +19,16 @@
     "unlock_mode": {"enum": ["manual", "guided"]},
     "participation_mode": {"enum": ["teams", "solo"], "default": "teams", "description": "§3.1: `solo` models teams of one — the import creates one team per participant; nothing else in the document branches on it."},
     "theme": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
+    "gamemaster": {
+      "description": "§3.1 (ADR-0023): the character who gives this event's help. Omitted, the UI uses its generic name and the voice is neutral. No field takes a placeholder (§3.4 check 13).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {"$ref": "#/$defs/langMap"},
+        "persona": {"$ref": "#/$defs/langMap"},
+        "greeting": {"$ref": "#/$defs/langMap"}
+      }
+    },
     "challenges": {
       "type": "array",
       "minItems": 1,
@@ -47,6 +57,12 @@
           "points": {"type": "integer", "minimum": 0},
           "hint_cost": {"type": "integer", "minimum": 0},
           "hint_cap": {"type": "integer", "minimum": 0},
+          "obstacles": {
+            "description": "§3.2: the challenge's story obstacles, listed beside the ones its minigame brings. The ids are unique within this challenge (§3.4 check 16) and no text takes a placeholder (check 13).",
+            "type": "array",
+            "maxItems": 8,
+            "items": {"$ref": "#/$defs/obstacle"}
+          },
           "depends_on": {"type": "array", "items": {"type": "string"}},
           "rewards": {
             "type": "object",
@@ -66,6 +82,18 @@
       "minProperties": 1,
       "propertyNames": {"type": "string", "pattern": "^[a-z]{2}(-[A-Z]{2})?(?![\\s\\S])"},
       "additionalProperties": {"type": "string", "minLength": 1}
+    },
+    "obstacle": {
+      "description": "§3.2: where a team gets stuck, and the help for it. `label` names a state, never a way out; `nudge` is the free first step; `hints` run from vague to concrete.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "nudge", "hints"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}(?![\\s\\S])"},
+        "label": {"$ref": "#/$defs/langMap"},
+        "nudge": {"$ref": "#/$defs/langMap"},
+        "hints": {"type": "array", "minItems": 1, "maxItems": 5, "items": {"$ref": "#/$defs/langMap"}}
+      }
     },
     "rewardDecl": {
       "type": "object",
