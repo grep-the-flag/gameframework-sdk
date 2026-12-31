@@ -22,3 +22,14 @@ rewards:
 resources:
   cpu: "1.0"
   memory: 512M
+obstacles:
+  - id: tiles-out-of-order
+    label:
+      en: We see the tiles
+      de: Wir sehen die Kacheln
+    nudge:
+      en: Work on one row at a time.
+      de: Löst eine Reihe nach der anderen.
+    hints:
+      - en: Solve the top row first and then leave it alone.
+        de: Löst zuerst die oberste Reihe und lasst sie dann in Ruhe.

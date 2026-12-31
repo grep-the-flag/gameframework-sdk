@@ -25,3 +25,16 @@ rewards:
 resources:
   cpu: "0.5"
   memory: 512M
+obstacles:                         # mechanics only (§2.1): no story, no host, no reward value
+  - id: stuck-as-ourselves
+    label:
+      en: We are logged in and cannot go higher
+      de: Wir sind angemeldet und kommen nicht höher
+    nudge:
+      en: Look at what runs without anyone starting it.
+      de: Schaut, was läuft, ohne dass jemand es startet.
+    hints:
+      - en: A scheduled job runs under another account.
+        de: Ein geplanter Job läuft unter einem anderen Konto.
+      - en: Check which of its scripts you may write to.
+        de: Prüft, welche seiner Skripte ihr beschreiben dürft.

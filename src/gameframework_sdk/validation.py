@@ -1,8 +1,9 @@
 import json
+import sys
 from collections.abc import Collection, Iterable, Iterator
 from importlib.resources import files
 from itertools import islice
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from jsonschema import Draft202012Validator
 
@@ -43,6 +44,119 @@ def _schema(name: str) -> dict[str, Any]:
     return json.loads((files("gameframework_sdk") / "schemas" / name).read_text())
 
 
+# A refusal repeats a bounded part of what it refuses: a placeholder is cut to the
+# first length and a schema error message to the second, `…` among them.
+_PLACEHOLDER_EXCERPT = 64
+_SCHEMA_MESSAGE_BOUND = 300
+# An integer of more bits than this is written as a cut hex excerpt. YAML builds one
+# of any length from a hex literal, and Python refuses to write out more than 4300
+# decimal digits.
+_WRITTEN_INTEGER_BITS = 200
+
+
+def _excerpt(raw: str, bound: int = _PLACEHOLDER_EXCERPT) -> str:
+    if len(raw) <= bound:
+        return raw
+    return raw[: bound - 1] + "…"
+
+
+def _shortened(message: str) -> str:
+    """`message` within `_SCHEMA_MESSAGE_BOUND`, cut in the middle: a schema error
+    names the value first and the reason last."""
+    if len(message) <= _SCHEMA_MESSAGE_BOUND:
+        return message
+    tail = _SCHEMA_MESSAGE_BOUND // 2
+    return f"{message[: _SCHEMA_MESSAGE_BOUND - tail - 1]}…{message[-tail:]}"
+
+
+def _pieces(value: object) -> Iterator[str]:
+    """`repr(value)` piece by piece, so that a reader can stop early."""
+    if isinstance(value, dict):
+        yield "{"
+        for index, (key, item) in enumerate(cast("dict[object, object]", value).items()):
+            yield f"{', ' if index else ''}{key!r}: "
+            yield from _pieces(item)
+        yield "}"
+    elif isinstance(value, list | tuple):  # a tuple is an entry of `!!pairs`
+        opening, closing = "[]" if isinstance(value, list) else "()"
+        yield opening
+        for index, item in enumerate(cast("list[object]", value)):
+            yield ", " if index else ""
+            yield from _pieces(item)
+        yield closing
+    else:
+        yield repr(value)
+
+
+def _cut_repr(value: object) -> str:
+    """The start of `repr(value)`. A few YAML aliases name a value far larger than
+    the document that holds it, so it is not written out first and cut after."""
+    written = ""
+    for piece in _pieces(value):
+        written += piece
+        if len(written) > _SCHEMA_MESSAGE_BOUND:
+            break
+    return _excerpt(written, _SCHEMA_MESSAGE_BOUND)
+
+
+class _Dict(dict[Any, Any]):
+    def __repr__(self) -> str:
+        return _cut_repr(self)
+
+
+class _List(list[Any]):
+    def __repr__(self) -> str:
+        return _cut_repr(self)
+
+
+class _HugeInt(int):
+    def __repr__(self) -> str:
+        return _excerpt(hex(self))
+
+    __str__ = __repr__
+
+
+def _printable(document: Any) -> Any:
+    """A copy of a parsed document that is safe to name in an error message.
+
+    It holds the same values and validates as they do; only the writing out of its
+    mappings, lists and huge integers is cut. The walk keeps its own stack, because
+    aliases nest a value deeper than Python recurses, and it copies each object
+    once, so what the document shares stays shared.
+    """
+    copies: dict[int, Any] = {}
+    pending: list[dict[Any, Any] | list[Any]] = []
+
+    def copy_of(value: Any) -> Any:
+        if isinstance(value, int):
+            if value.bit_length() <= _WRITTEN_INTEGER_BITS:
+                return value
+        elif not isinstance(value, dict | list | tuple | set):
+            return value
+        key = id(cast("object", value))
+        if key not in copies:
+            if isinstance(value, int):
+                copies[key] = _HugeInt(value)
+            elif isinstance(value, tuple):
+                copies[key] = tuple(map(copy_of, cast("tuple[Any, ...]", value)))
+            elif isinstance(value, set):  # `!!set`
+                copies[key] = set(map(copy_of, cast("set[Any]", value)))
+            else:
+                container = cast("dict[Any, Any] | list[Any]", value)
+                copies[key] = _Dict() if isinstance(container, dict) else _List()
+                pending.append(container)
+        return copies[key]
+
+    root = copy_of(document)
+    while pending:
+        source = pending.pop()
+        if isinstance(source, dict):
+            copies[id(source)].update({copy_of(k): copy_of(v) for k, v in source.items()})
+        else:
+            copies[id(source)].extend(map(copy_of, source))
+    return root
+
+
 def _path_part_key(part: object) -> tuple[int, int, str]:
     """Order the parts of an error path: numbers, then other keys, then strings.
 
@@ -63,10 +177,17 @@ def _schema_errors(schema_file: str, manifest: dict[str, Any]) -> list[str]:
     # and nothing about this code. Suppressed at the one call site rather than
     # by relaxing the rule for `src`.
     raw = validator.iter_errors(manifest)  # pyright: ignore[reportUnknownMemberType]
-    return [
-        f"{'/'.join(str(p) for p in error.absolute_path) or '<root>'}: {error.message}"
-        for error in sorted(raw, key=lambda e: [_path_part_key(p) for p in e.absolute_path])
+    # Each message is cut as its error arrives, and the error dropped: jsonschema
+    # writes a long string out whole, and aliases can name one in any number of errors.
+    found = [
+        (
+            [_path_part_key(p) for p in error.absolute_path],
+            f"{'/'.join(str(p) for p in error.absolute_path) or '<root>'}: "
+            f"{_shortened(error.message)}",
+        )
+        for error in raw
     ]
+    return [line for _, line in sorted(found, key=lambda entry: entry[0])]
 
 
 def _duplicates(items: Iterable[Any]) -> list[Any]:
@@ -305,22 +426,20 @@ def _parse_reference(body: str) -> tuple[str | None, str, int | None] | None:
     # knows only 0-9.
     if attribute != "port" or len(rest) != 1 or not (rest[0].isascii() and rest[0].isdigit()):
         return None
-    return minigame_id, attribute, int(rest[0])
+    # `int` refuses a very long run of digits, leading zeros among them. It converts
+    # any run up to this threshold, whatever its limit is set to; no port is near it.
+    digits = rest[0].lstrip("0") or "0"
+    if len(digits) > sys.int_info.str_digits_check_threshold:
+        return None
+    return minigame_id, attribute, int(digits)
 
 
-# Check 13 reports at most this many errors, both of its halves together, and then
-# one line naming how many more there were. A language map can hold many keys that
-# share one string (a YAML alias builds exactly that), so the errors a small
-# document could name are not bounded by its size.
+# Check 13 reports at most this many errors per document — an event's two halves
+# together, or a minigame's obstacle texts — and then one line naming how many more
+# there were. A language map can hold many keys that share one string (a YAML alias
+# builds exactly that), so the errors a small document could name are not bounded by
+# its size.
 _MAX_PLACEHOLDER_ERRORS = 100
-# A reported placeholder is cut to this many characters, the last of them `…`.
-_PLACEHOLDER_EXCERPT = 64
-
-
-def _excerpt(raw: str) -> str:
-    if len(raw) <= _PLACEHOLDER_EXCERPT:
-        return raw
-    return raw[: _PLACEHOLDER_EXCERPT - 1] + "…"
 
 
 def _encodable(message: str) -> str:
@@ -344,28 +463,53 @@ def _bounded(errors: Iterator[str]) -> list[str]:
     return [*head, f"and {more} more"] if more else head
 
 
-def _forbidden_placeholder_errors(
-    manifest: dict[str, Any], challenges: list[dict[str, Any]]
-) -> Iterator[str]:
-    """§3.4 check 13, second half: no placeholder in `name` or `challenges[].title`.
+def _obstacle_fields(
+    obstacles: list[dict[str, Any]], prefix: str = ""
+) -> Iterator[tuple[str, dict[str, str], str]]:
+    """Every text of `obstacles` as `(where, language_map, what)`, for check 13."""
+    for index, obstacle in enumerate(obstacles):
+        at = f"{prefix}obstacles/{index}"
+        yield f"{at}/label", obstacle["label"], "an obstacle label"
+        yield f"{at}/nudge", obstacle["nudge"], "an obstacle nudge"
+        for number, hint in enumerate(obstacle["hints"]):
+            yield f"{at}/hints/{number}", hint, "an obstacle hint"
 
-    The framework serves those two fields as written and substitutes nothing
-    in them, so a `{{…}}` there would reach a player literally. `{{` always
-    opens a placeholder and §3.2 defines no escape, so the rule is on the
-    opener: a well-formed one, an unknown one and an unterminated one are
-    refused alike, and a lone `}}` opens nothing. Every language of both maps
-    is checked, and the document alone is read, so this runs with or without a
-    resolver. The errors are produced one at a time (`_bounded`).
+
+def _opener_errors(fields: list[tuple[str, dict[str, str], str]], reason: str) -> Iterator[str]:
+    """One error per `{{` in any language of fields that take no placeholder.
+
+    `{{` always opens a placeholder and §3.2 defines no escape, so the rule is
+    on the opener: a well-formed one, an unknown one and an unterminated one are
+    refused alike, and a lone `}}` opens nothing. The errors are produced one at
+    a time (`_bounded`).
     """
-    fields: list[tuple[str, dict[str, str], str]] = [("name", manifest["name"], "the event name")]
-    fields += [(f"challenges/{c['id']}/title", c["title"], "a challenge title") for c in challenges]
     return (
-        f"{where}/{language}: placeholder '{_excerpt(raw)}' is not allowed in {what} — "
-        "placeholders are allowed in story and challenges[].text only"
+        f"{where}/{language}: placeholder '{_excerpt(raw)}' is not allowed in {what} — {reason}"
         for where, language_map, what in fields
         for language, text in language_map.items()
         for raw, _ in _placeholders(text)
     )
+
+
+def _forbidden_placeholder_errors(
+    manifest: dict[str, Any], challenges: list[dict[str, Any]]
+) -> Iterator[str]:
+    """§3.4 check 13, second half: placeholders only in `story` and `challenges[].text`.
+
+    The framework substitutes nothing in the event name, the challenge titles,
+    the character's maps or a story obstacle's texts, so a `{{…}}` there would
+    reach a player literally — or, in the persona, the provider that voices it. The document
+    alone is read, so this runs with or without a resolver.
+    """
+    fields: list[tuple[str, dict[str, str], str]] = [("name", manifest["name"], "the event name")]
+    fields += [(f"challenges/{c['id']}/title", c["title"], "a challenge title") for c in challenges]
+    fields += [
+        (f"gamemaster/{key}", language_map, f"the gamemaster's {key}")
+        for key, language_map in manifest.get("gamemaster", {}).items()
+    ]
+    for c in challenges:
+        fields += _obstacle_fields(c.get("obstacles", []), f"challenges/{c['id']}/")
+    return _opener_errors(fields, "placeholders are allowed in story and challenges[].text only")
 
 
 def _placeholder_errors(
@@ -374,7 +518,7 @@ def _placeholder_errors(
     resolved: dict[str, dict[str, Any]],
 ) -> list[str]:
     """§3.4 check 13: access placeholders in `story` and `challenges[].text`,
-    and none in `name` or `challenges[].title` (`_forbidden_placeholder_errors`).
+    and none in any other text of the event (`_forbidden_placeholder_errors`).
 
     A host port is allocated when the run is created, long after these texts
     were written (§4.1), so the text carries a placeholder and the framework
@@ -463,7 +607,8 @@ def _placeholder_diagnostics(
                     )
                 elif container_port is not None and container_port not in declared:
                     yield (
-                        f"{at}: placeholder '{shown}' names container port {container_port}, "
+                        f"{at}: placeholder '{shown}' names container port "
+                        f"{_excerpt(str(container_port))}, "
                         f"which minigame '{minigame_id}' does not declare"
                     )
 
@@ -552,6 +697,9 @@ def validate_minigame(manifest: dict[str, Any]) -> list[str]:
       would make §3.4's reward-type check nondeterministic.
     - the two-container rules that compare sibling values
       (`_companion_errors`).
+    - `obstacles[].id` is unique within `obstacles`, and no obstacle text
+      carries a `{{` in any language: the framework substitutes nothing there.
+      Those errors are bounded like check 13's (`_bounded`).
 
     §3.4's check 11 is here for the same reason — it reads two fields of
     this one document against each other: `solve_mode: callback` is
@@ -569,6 +717,7 @@ def validate_minigame(manifest: dict[str, Any]) -> list[str]:
     event half of check 12 — that an event actually wires that slot — lives
     in `_slot_errors`, because only there is there an event.
     """
+    manifest = _printable(manifest)
     errors = _schema_errors("minigame.schema.json", manifest)
     if errors:
         return errors
@@ -587,6 +736,14 @@ def validate_minigame(manifest: dict[str, Any]) -> list[str]:
     errors += _companion_errors(manifest)
     if _tcp_ports(manifest) and manifest.get("solve_mode", "flag") == "callback":
         errors.append("solve_mode: 'callback' is not allowed for a minigame declaring tcp_ports")
+
+    obstacles = manifest["obstacles"]
+    errors += [
+        f"obstacles: duplicate obstacle id '{i}'" for i in _duplicates(o["id"] for o in obstacles)
+    ]
+    errors += _bounded(
+        _opener_errors(list(_obstacle_fields(obstacles)), "obstacle texts are plain text")
+    )
     return errors
 
 
@@ -632,19 +789,23 @@ def validate_event(
     does need the referenced manifest, so it travels through `resolver` with
     checks 1-4 and is skipped without one.
 
+    Check 16 (story-obstacle ids unique within their challenge) and check 17
+    (`hint_cap` at most `points`; left out, it is the points) read this
+    document alone.
+
     Check 13 validates the access placeholders in `story` and
     `challenges[].text` (`_placeholder_errors`), and refuses any placeholder
-    in `name` and `challenges[].title` (`_forbidden_placeholder_errors`). It
-    straddles the same line: its grammar, event-scope and forbidden-field
-    halves need only this document, while the part reading a referenced
-    manifest's `tcp_ports` is skipped along with checks 1-4 when no resolver
-    is given.
+    in every other text (`_forbidden_placeholder_errors`). It straddles the
+    same line: its grammar, event-scope and forbidden-field halves need only
+    this document, while the part reading a referenced manifest's `tcp_ports`
+    is skipped along with checks 1-4 when no resolver is given.
 
     Check 15 (`_tcp_address_errors`) is the mirror of that: where check 13
     asks whether the placeholders present are correct, it asks whether a
     challenge running a `tcp_ports` game carries one at all. It reads the
     referenced manifest and therefore travels with checks 1-4 as well.
     """
+    manifest = _printable(manifest)
     errors = _schema_errors("event.schema.json", manifest)
     if errors:
         return errors
@@ -670,6 +831,19 @@ def validate_event(
         for cid, label in labels.items()
         if label in reserved
     ]
+
+    for c in challenges:
+        obstacle_ids = (o["id"] for o in c.get("obstacles", []))
+        errors += [
+            f"challenges/{c['id']}/obstacles: duplicate obstacle id '{i}'"
+            for i in _duplicates(obstacle_ids)
+        ]
+        cap = c.get("hint_cap", c["points"])
+        if cap > c["points"]:
+            errors.append(
+                f"challenges/{c['id']}/hint_cap: {cap} exceeds the challenge's "
+                f"points ({c['points']})"
+            )
 
     produced: dict[str, str] = {}
     for c in challenges:
@@ -699,7 +873,7 @@ def validate_event(
                 errors.append(f"challenges/{c['id']}: consumed reward '{name}' produced by itself")
 
     resolved: dict[str, dict[str, Any]] = {}
-    own_errors: dict[str, list[str]] = {}  # per distinct minigame id, validated once
+    own_errors: dict[tuple[str, str], list[str]] = {}  # per distinct reference, validated once
     if resolver is not None:
         for c in challenges:
             ref = c["minigame"]
@@ -710,10 +884,11 @@ def validate_event(
                     "does not resolve to a manifest"
                 )
             else:
-                if ref["id"] not in own_errors:
-                    own_errors[ref["id"]] = validate_minigame(referenced)
-                    errors += [f"minigame '{ref['id']}': {e}" for e in own_errors[ref["id"]]]
-                if own_errors[ref["id"]]:
+                key = (ref["id"], ref["version"])
+                if key not in own_errors:
+                    own_errors[key] = validate_minigame(referenced)
+                    errors += [f"minigame '{ref['id']}': {e}" for e in own_errors[key]]
+                if own_errors[key]:
                     continue
                 resolved[ref["id"]] = referenced
                 errors += _slot_errors(c, referenced)

@@ -32,3 +32,14 @@ rewards:
 resources:
   cpu: "0.5"
   memory: 256M
+obstacles:
+  - id: no-way-across
+    label:
+      en: We see no way from our box into the other one
+      de: Wir sehen keinen Weg von unserem Rechner auf den anderen
+    nudge:
+      en: Find out what the other machine answers on.
+      de: Findet heraus, worauf der andere Rechner antwortet.
+    hints:
+      - en: Scan the other machine for open ports.
+        de: Sucht auf dem anderen Rechner nach offenen Ports.
