@@ -145,6 +145,14 @@ MINIGAME_BASICS = {
     "contract": ">=0.1,<1.0",
     "http": {"port": 8000},
     "resources": {"cpu": "0.5", "memory": "256M"},
+    "obstacles": [
+        {
+            "id": "first-step",
+            "label": {"en": "We do not know where to start"},
+            "nudge": {"en": "Look at what the game shows."},
+            "hints": [{"en": "Try the first control."}],
+        }
+    ],
 }
 
 SLIDE_PUZZLE = {
