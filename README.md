@@ -48,7 +48,7 @@ docker run -d --name "$name" --cidfile "$dir/cid" \
   --add-host callback.test:host-gateway \
   -p 127.0.0.1:8000:8000 "$name"
 
-uvx --from git+https://github.com/grep-the-flag/gameframework-sdk@v0.0.4 gameframework-contract-check \
+uvx --from git+https://github.com/grep-the-flag/gameframework-sdk@v0.0.6 gameframework-contract-check \
   --manifest minigame.yaml --base-url http://127.0.0.1:8000 --token-file "$dir/token" \
   --callback-bind 0.0.0.0 --callback-host callback.test --callback-port 8099 \
   --solve-command ./ci/solve.sh                    # the last two lines: callback games only
